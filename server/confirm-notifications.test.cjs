@@ -1,12 +1,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createConfirmNotifications, notificationText } = require('./confirm-notifications.cjs');
+const { createConfirmNotifications, notificationText, failureText } = require('./confirm-notifications.cjs');
 const bet = { betId: 'HAN187', game: 'Hanwha Life Esports vs Bilibili Gaming', team: 'Hanwha Life Esports', bet: 'Moneyline',
-  risk: 500, odds: -110, partnerName: 'Trevor', bettorName: 'Luke', betDate: '2026-11-04', telegramBotId: '1', telegramChatId: '-5550868176', complete: true, grade: 'WIN', pl: 454.55 };
+  risk: 500, odds: -110, partnerName: 'Trevor', bettorName: 'Luke', betDate: '2026-11-03', gameAt: '2026-11-05T00:00:00.000Z', telegramBotId: '1', telegramChatId: '-5550868176', complete: true, grade: 'WIN', pl: 454.55 };
 
 function fixture() {
   const jobs = {}, sent = [];
   let time = new Date('2026-11-04T22:00:00.000Z'), failure, acquired = 1, deleted = false;
+  const source = { status: 'error', updateId: 42 };
   const db = {
     async execute(sql, p = []) {
       if (sql.includes('GET_LOCK')) return [[{ acquired }]];
@@ -15,7 +16,9 @@ function fixture() {
         const [id, bet_row_id, bet_revision, source_id, bot_id, chat_id, kind, payload, created_at, updated_at] = p;
         jobs[id] ||= { id, bet_row_id, bet_revision, source_id, bot_id, chat_id, kind, payload, created_at, updated_at, status: 'pending', attempts: 0, retry_at_ms: 0 };
       } else if (sql.startsWith('SELECT n.*')) return [Object.values(jobs).filter(job => job.status === 'pending' || job.status === 'error' && job.attempts < 3 && job.retry_at_ms <= p[0])
-        .sort((a, b) => a.bet_revision - b.bet_revision).map(job => ({ ...job, bet_payload: { deletedAt: deleted ? 'deleted' : null } }))];
+        .sort((a, b) => a.bet_revision - b.bet_revision).map(job => ({ ...job,
+          bet_payload: job.bet_row_id ? { deletedAt: deleted ? 'deleted' : null } : null,
+          source_status: source.status, source_update_id: source.updateId }))];
       else if (sql.startsWith('SELECT COUNT')) return [[{ n: Object.values(jobs).filter(job => job.bet_row_id === p[0] && job.bet_revision < p[1]
         && (['pending', 'sending'].includes(job.status) || job.status === 'error' && job.attempts < 3)).length }]];
       else if (sql.includes("status = 'uncertain'")) {
@@ -31,24 +34,100 @@ function fixture() {
   const pool = { async getConnection() { return db; } };
   const telegramService = { async sendMessage(input) { sent.push(input); if (failure) throw failure; return { message: { messageId: sent.length } }; } };
   const make = () => createConfirmNotifications({ telegramService, now: () => time, logger: { error() {} } });
-  return { db, pool, jobs, sent, make, notifications: make(), advance() { time = new Date(time.getTime() + 60001); },
+  return { db, pool, jobs, sent, source, make, notifications: make(), advance() { time = new Date(time.getTime() + 60001); },
     fail(error) { failure = error; }, lock(value) { acquired = value; }, deleteBet() { deleted = true; } };
 }
 
-test('receipts use compact bet details and outcome emojis without repeating chat context', () => {
+const failedSource = { message: { botId: '1', chatId: '-5550868176', updateId: 42, candidateBetIds: ['HAN187'] } };
+
+test('failure alerts identify the submission and give corrective steps without exposing parser errors', () => {
+  assert.match(failureText(failedSource.message, 'parse'), /Bet ID: HAN187\n.*couldn't parse.*No bet was logged.*selection, risk amount, and odds/);
+  assert.match(failureText(failedSource.message, 'unmatched', ['BAD999']), /Bet ID: BAD999\n.*couldn't match.*not logged.*check the Bet ID/);
+});
+
+test('source failure alerts send without a bet row and are deduplicated across retries and restarts', async () => {
+  const f = fixture();
+  await f.notifications.enqueueFailure(f.db, 'source', 1, failedSource, 'parse');
+  await f.notifications.enqueueFailure(f.db, 'source', 2, failedSource, 'parse');
+  assert.equal(Object.keys(f.jobs).length, 1);
+  assert.equal(Object.values(f.jobs)[0].bet_row_id, null);
+  await f.notifications.flush(f.pool);
+  await f.make().flush(f.pool);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].chatId, '-5550868176');
+  assert.equal(f.sent[0].expectedBotId, '1');
+  assert.match(f.sent[0].text, /couldn't parse/);
+});
+
+test('failure delivery retries safely and drops warnings resolved or superseded before sending', async () => {
+  const f = fixture();
+  await f.notifications.enqueueFailure(f.db, 'source', 1, failedSource, 'parse');
+  f.fail(Object.assign(new Error('Rejected'), { telegramSafe: true }));
+  await f.notifications.flush(f.pool);
+  await f.notifications.flush(f.pool);
+  assert.equal(f.sent.length, 1);
+  f.advance(); f.fail(null);
+  await f.make().flush(f.pool);
+  assert.equal(f.sent.length, 2);
+  for (const changes of [{ status: 'parsed' }, { status: 'manual' }, { updateId: 43 }]) {
+    const resolved = fixture();
+    await resolved.notifications.enqueueFailure(resolved.db, 'source', 1, failedSource, 'parse');
+    Object.assign(resolved.source, changes);
+    await resolved.notifications.flush(resolved.pool);
+    assert.equal(resolved.sent.length, 0);
+    assert.equal(Object.values(resolved.jobs)[0].status, 'cancelled');
+  }
+});
+
+test('an AI retry in progress does not cancel an undelivered warning for the same submission', async () => {
+  for (const status of ['pending', 'processing']) {
+    const f = fixture();
+    await f.notifications.enqueueFailure(f.db, 'source', 1, failedSource, 'parse');
+    f.source.status = status;
+    await f.notifications.flush(f.pool);
+    assert.equal(f.sent.length, 1);
+  }
+});
+
+test('notification schema upgrades existing outboxes to support warnings without a bet row', async () => {
+  const sql = [];
+  await createConfirmNotifications().ensure({ async query(statement) {
+    sql.push(statement);
+    if (statement.includes("LIKE 'chat_id'")) return [[{ Type: 'varchar(200)', Null: 'NO' }]];
+    if (statement.includes("LIKE 'bet_row_id'")) return [[{ Type: 'varchar(36)', Null: 'NO' }]];
+    return [[]];
+  } });
+  assert.ok(sql.includes('ALTER TABLE hub_confirm_notifications MODIFY bet_row_id VARCHAR(36) NULL'));
+});
+
+test('webhook parsing failures use the configured confirmation destination', async () => {
+  const f = fixture(); f.source.updateId = null;
+  await f.notifications.enqueueFailure(f.db, 'webhook-source', 1, {
+    message: { source: 'webhook', betIds: ['HAN187'] }, notificationBotId: '7', notificationChatId: '@confirmation_channel',
+  }, 'parse');
+  await f.notifications.flush(f.pool);
+  assert.equal(f.sent[0].chatId, '@confirmation_channel');
+  assert.equal(f.sent[0].expectedBotId, '7');
+});
+
+test('receipts use compact bet details and grade receipts include the BetID, Eastern game date, and match', () => {
   assert.equal(notificationText('logged', { ...bet, partnerName: 'trevor_partner', risk: 100 }),
     'Hanwha Life Esports Moneyline, risking $100.00 at -110, was logged 🎯');
-  for (const kind of ['logged', 'grade', 'delete']) assert.doesNotMatch(notificationText(kind, bet), /\n|Bettor|Luke|Trevor|HAN187|Bilibili|2026-11-04/);
+  for (const kind of ['logged', 'delete']) assert.doesNotMatch(notificationText(kind, bet), /\n|Bettor|Luke|Trevor|HAN187|Bilibili|2026-11-04/);
+  assert.match(notificationText('grade', bet), /^BetID: HAN187 · Game Date \(ET\): 2026-11-04\nMatch: Hanwha Life Esports vs Bilibili Gaming\n/);
   assert.match(notificationText('grade', bet), /was graded WIN with net P\/L of \+\$454.55\. ✅$/);
   assert.equal(notificationText('grade', { ...bet, risk: 1, grade: 'LOSS', pl: -1 }),
-    'Hanwha Life Esports Moneyline, risking $1.00 at -110, was graded LOSS with net P/L of -$1.00. ❌');
-  assert.doesNotMatch(notificationText('grade', bet), /\n|Bettor|Luke/);
+    'BetID: HAN187 · Game Date (ET): 2026-11-04\nMatch: Hanwha Life Esports vs Bilibili Gaming\nHanwha Life Esports Moneyline, risking $1.00 at -110, was graded LOSS with net P/L of -$1.00. ❌');
+  assert.doesNotMatch(notificationText('grade', bet), /Bettor|Luke|Trevor|2026-11-03|2026-11-05/);
   for (const [grade, pl, text] of [['LOSS', -500, '-$500.00'], ['VOID', 0, '$0.00'], ['PARTRETURN', -25, '-$25.00']]) {
     assert.ok(notificationText('grade', { ...bet, grade, pl }).includes(`was graded ${grade} with net P/L of ${text}.`));
   }
   assert.match(notificationText('grade', { ...bet, grade: 'UNGRADED', pl: null }), /is now ungraded with net P\/L pending\./);
   assert.equal(notificationText('grade', { ...bet, betId: 'GEN336', game: 'Gen.G vs LYON', team: 'Gen.G', bet: 'Map 1', risk: 250, odds: 100, partnerName: 'trevor_partner', grade: 'VOID', pl: 0 }),
-    'Gen.G Map 1, risking $250.00 at +100, was graded VOID with net P/L of $0.00.');
+    'BetID: GEN336 · Game Date (ET): 2026-11-04\nMatch: Gen.G vs LYON\nGen.G Map 1, risking $250.00 at +100, was graded VOID with net P/L of $0.00.');
+  for (const gameAt of [null, '', 'invalid']) assert.match(notificationText('grade', { ...bet, gameAt }), /^BetID: HAN187 · Game Date \(ET\): Not provided\n/);
+  assert.equal(notificationText('grade', { ...bet, game: 'Boston Univ. vs Harvard Univ.', team: 'Total Goals', bet: 'Total goals over 5.5', sport: 'hockey', risk: 625, odds: -108, pl: 578.70 }),
+    'BetID: HAN187 · Game Date (ET): 2026-11-04\nMatch: Boston Univ. vs Harvard Univ.\nTotal goals over 5.5, risking $625.00 at -108, was graded WIN with net P/L of +$578.70. ✅');
   assert.match(notificationText('logged', { ...bet, complete: false, risk: null, odds: null }), /Not provided/);
   assert.match(notificationText('logged', { ...bet, complete: false }), /some details need review in Confirms 🎯$/);
   assert.equal(notificationText('delete', { ...bet, team: 'Gen.G', bet: 'Map 1', risk: 250, odds: 100 }),
@@ -69,6 +148,16 @@ test('one receipt per saved revision sends to the original bot/chat and survives
   assert.match(f.sent[0].text, /was logged 🎯$/);
   assert.match(f.sent[1].text, /was graded WIN/);
   assert.ok(Object.values(f.jobs).every(job => job.status === 'sent'));
+});
+
+test('webhook receipts use their configured Telegram destination and bot without a Telegram source message', async () => {
+  const f = fixture();
+  await f.notifications.enqueue(f.db, 'source', 'webhook-bet', 1, 'logged', { ...bet, telegramBotId: null, telegramChatId: null,
+    notificationBotId: '7', notificationChatId: '@confirmation_channel' });
+  await f.notifications.flush(f.pool);
+  assert.equal(f.sent[0].chatId, '@confirmation_channel');
+  assert.equal(f.sent[0].expectedBotId, '7');
+  assert.match(f.sent[0].text, /was logged 🎯$/);
 });
 
 test('confirmed rejections back off and retry, while timeouts and interrupted sends never resend automatically', async () => {

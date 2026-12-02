@@ -100,6 +100,23 @@ test('shows queued and failed Telegram receipts and refreshes their delivery sta
   expect(await screen.findByText('Telegram log: Sent')).toBeInTheDocument();
 });
 
+test('shows an unmatched submission under its candidate Bet ID with its Telegram alert status', async () => {
+  stored.sources[0] = { ...stored.sources[0], status: 'review', bets: [], eligibleBetIds: [],
+    message: { ...reply, text: 'BAD999 ML -110 $100', betIds: [], candidateBetIds: ['BAD999'] },
+    issues: ['The Bet ID could not be matched to a bet sent to this partner chat.'],
+    failureNotifications: [{ id: 'failure-1', status: 'pending' }],
+  };
+  render(<ConfirmsInbox />);
+  const group = await screen.findByRole('article', { name: 'Bet ID BAD999' });
+  expect(within(group).getByText('Raw reply · BAD999')).toBeInTheDocument();
+  expect(within(group).getByText('Telegram submission alert: Queued')).toBeInTheDocument();
+  expect(within(group).getByRole('button', { name: 'Retry AI' })).toBeDisabled();
+  expect(within(group).queryByRole('button', { name: 'Add bet manually' })).not.toBeInTheDocument();
+  stored.sources[0].failureNotifications[0] = { id: 'failure-1', status: 'error', error: 'Bot cannot access that chat.' };
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh replies' }));
+  expect(await screen.findByText(/Telegram submission alert: Delivery failed/)).toHaveTextContent('Bot cannot access that chat.');
+});
+
 test('loads editable wager fields, grading options and original source without credential controls or all-messages filter', async () => {
   render(<ConfirmsInbox />);
   await screen.findByLabelText('Bet ID for bet-1');

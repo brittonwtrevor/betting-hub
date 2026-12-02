@@ -49,6 +49,7 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
   const identifies = (partner, id) => partner.id === id || partner.legacyIds?.includes(id);
   const partners = [...registeredPartners, ...edited.recipients.filter(partner => !registeredPartners.some(item => identifies(item, partner.id)))];
   const currentRecipients = () => edited.recipients.map(partner => registeredPartners.find(item => identifies(item, partner.id)) || partner);
+  const hasWebhooks = currentRecipients().some(partner => partner.webhook?.enabled);
   const manual = Boolean(draft.manualText);
   const matchup = manual ? 'Manual bet' : `${draft.game.team_a} vs ${draft.game.team_b}`;
   const details = manual ? `Created ${easternTime(draft.createdAt)}` : `${gameDescription(draft.game)} · ${easternTime(draft.game.begin_at)}`;
@@ -76,7 +77,7 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
       const result = await onSend({ ...edited, recipients: currentRecipients() });
       setEdited(result); setDirty(false);
       const incomplete = result.deliveries?.some(item => item.status !== 'sent');
-      setSaved(incomplete ? 'Check delivery status below.' : 'Sent to selected Telegram channels.');
+      setSaved(incomplete ? 'Check delivery status below.' : result.deliveries?.some(item => item.transport === 'webhook') ? 'Sent to selected Telegram channels and partner webhooks.' : 'Sent to selected Telegram channels.');
     } catch (failure) { setError(failure.message); }
     finally { setBusy(false); setSending(false); }
   }
@@ -103,11 +104,14 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
               {!partners.length && <p><a href="#/partners">Add partners and groups in Partner Accounting →</a></p>}
               {partners.map(partner => {
                 const channel = partner.telegramChannel?.trim().toLowerCase();
-                const sent = channel && edited.deliveries?.some(delivery => delivery.status === 'sent' &&
-                  (delivery.channel?.toLowerCase() === channel || delivery.chatId === channel));
+                const telegramSent = channel && edited.deliveries?.some(delivery => delivery.status === 'sent' &&
+                  delivery.transport !== 'webhook' && (delivery.channel?.toLowerCase() === channel || delivery.chatId === channel));
+                const webhookSent = !partner.webhook?.enabled || edited.deliveries?.some(delivery => delivery.transport === 'webhook' &&
+                  delivery.partnerId === partner.id && delivery.channel === partner.webhook.url && delivery.status === 'sent');
+                const sent = telegramSent && webhookSent;
                 return <label key={partner.id} className="send-recipient" data-delivery={sent ? 'sent' : 'unsent'}>
                   <input type="checkbox" checked={edited.recipients.some(item => identifies(partner, item.id))} onChange={event => toggleRecipient(partner, event.target.checked)} />
-                  <span>{partner.name}<small>{partner.telegramChannel || 'No group added'}{sent && ' · Sent'}</small></span>
+                  <span>{partner.name}<small>{partner.telegramChannel || 'No group added'}{partner.webhook?.enabled && ' · Webhook enabled'}{sent && ' · Sent'}</small></span>
                 </label>;
               })}
             </fieldset>
@@ -115,8 +119,8 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
         </tr>
         <tr className="send-notes"><th scope="row"><label htmlFor={`notes-${draft.id}`}>Notes</label></th><td colSpan={manual ? 1 : 4}><textarea id={`notes-${draft.id}`} value={edited.notes} maxLength={2000} disabled={busy} onChange={event => change({ ...edited, notes: event.target.value })} /></td></tr>
       </tbody></table></div>
-      <div className="send-card-footer"><span>{edited.deliveries?.some(item => item.status === 'sent') ? 'Sent' : 'Draft'}{!manual && ` · ${edited.markets.length} markets`}{draft.game.publishedAt ? ` · Model published ${easternTime(draft.game.publishedAt)}` : ''}</span><div>{dirty && <span>Unsaved changes</span>}{saved && <span role="status">{saved}</span>}<button className="button button-secondary" type="submit" disabled={busy || !dirty || !partnersReady || !instructionsReady}>{busy && !sending ? 'Saving…' : 'Save changes'}</button><button className="button button-primary" type="button" disabled={busy || !edited.recipients.length || !partnersReady || !instructionsReady} onClick={send}>{sending ? 'Sending…' : 'Send to Telegram'}</button></div></div>
-      {!!edited.deliveries?.length && <ul className="send-deliveries" aria-label="Telegram delivery status">{edited.deliveries.map(item => <li key={item.key}>{item.name} ({item.channel}) · {item.status === 'sent' ? `Sent ${easternTime(item.sentAt)}` : item.status === 'sending' ? 'Awaiting delivery confirmation — refresh and check the partner chat.' : item.status === 'uncertain' ? 'Delivery unconfirmed — check the partner chat. This message will not be automatically resent.' : `Failed: ${item.error}`}</li>)}</ul>}
+      <div className="send-card-footer"><span>{edited.deliveries?.some(item => item.status === 'sent') ? 'Sent' : 'Draft'}{!manual && ` · ${edited.markets.length} markets`}{draft.game.publishedAt ? ` · Model published ${easternTime(draft.game.publishedAt)}` : ''}</span><div>{dirty && <span>Unsaved changes</span>}{saved && <span role="status">{saved}</span>}<button className="button button-secondary" type="submit" disabled={busy || !dirty || !partnersReady || !instructionsReady}>{busy && !sending ? 'Saving…' : 'Save changes'}</button><button className="button button-primary" type="button" disabled={busy || !edited.recipients.length || !partnersReady || !instructionsReady} onClick={send}>{sending ? 'Sending…' : hasWebhooks ? 'Send bet' : 'Send to Telegram'}</button></div></div>
+      {!!edited.deliveries?.length && <ul className="send-deliveries" aria-label={edited.deliveries.some(item => item.transport === 'webhook') ? 'Delivery status' : 'Telegram delivery status'}>{edited.deliveries.map(item => <li key={item.key}>{item.name}{item.transport === 'webhook' && ' · Webhook'} ({item.transport === 'webhook' ? new URL(item.channel).host : item.channel}) · {item.status === 'sent' ? `Sent ${easternTime(item.sentAt)}` : item.status === 'sending' ? 'Awaiting delivery confirmation — refresh and check delivery status.' : item.status === 'uncertain' ? 'Delivery unconfirmed — check the partner chat. This message will not be automatically resent.' : `Failed: ${item.error}`}</li>)}</ul>}
       {error && <p role="alert" className="sends-error">{error}</p>}
     </form>
   </article>;

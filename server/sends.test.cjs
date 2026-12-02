@@ -178,12 +178,50 @@ test('stale edits and removals are rejected and missing storage never pretends t
   await assert.rejects(createSendsService({ env: {} }).list(), { code: 'DB_NOT_CONFIGURED' });
 });
 
-async function readySend(marketIds = ['a:ml', 'match:kills:over:1']) {
+async function readySend(marketIds = ['a:ml', 'match:kills:over:1'], options = {}) {
   const db = database();
-  const service = createSendsService({ env, createPool: () => db.pool, numberStart: () => 145 });
+  const service = createSendsService({ env, createPool: () => db.pool, numberStart: () => 145, ...options });
   const draft = await service.add({ game, marketIds });
   return { service, draft: { ...draft, markets: draft.markets.map(market => ({ ...market, playTo: '+150', line: market.needsLine ? '25.5' : market.line })), notes: 'Line might move', recipients: [{ id: 'sam', name: 'Sam', telegramChannel: '-100123' }] } };
 }
+
+test('a send uses saved partner webhooks, isolates failures, and retries the same webhook ID without resending Telegram', async () => {
+  const partner = { id: 'sam', name: 'Sam', telegramChannel: '-100123', webhook: { enabled: true, url: 'https://partner.example/bets' } };
+  const webhookCalls = [], telegramCalls = [];
+  let failWebhook = true;
+  const { service, draft } = await readySend(['a:ml'], { partnersService: { async list() { return [partner]; } },
+    webhookDelivery: { async send(input) { webhookCalls.push(input); if (failWebhook) throw new Error('private-host password=secret'); } } });
+  const telegram = { async sendMessage(input) { telegramCalls.push(input); return { message: { messageId: 1 } }; } };
+  draft.recipients[0].webhook = { enabled: true, url: 'https://attacker.example' };
+  const first = await service.send(draft.id, draft, telegram);
+  assert.deepEqual(first.deliveries.map(item => item.status), ['sent', 'failed']);
+  assert.equal(webhookCalls[0].url, partner.webhook.url);
+  assert.equal(webhookCalls[0].payload.betId, draft.betId);
+  assert.equal(webhookCalls[0].payload.gameDate, '2026-11-05');
+  assert.equal(webhookCalls[0].payload.markets[0].fair, undefined);
+  assert.doesNotMatch(first.deliveries[1].error, /secret|private-host/);
+  failWebhook = false;
+  const second = await service.send(first.id, first, telegram);
+  assert.equal(telegramCalls.length, 1);
+  assert.equal(webhookCalls.length, 2);
+  assert.deepEqual(webhookCalls[1], webhookCalls[0]);
+  assert.deepEqual(second.deliveries.map(item => item.status), ['sent', 'sent']);
+  await service.send(second.id, second, telegram);
+  assert.equal(webhookCalls.length, 2);
+});
+
+test('successful webhook delivery continues after Telegram rejection and disabled partners receive no webhook', async () => {
+  const partner = { id: 'sam', name: 'Sam', telegramChannel: '-100123', webhook: { enabled: true, url: 'https://partner.example/bets' } };
+  let calls = 0;
+  const { service, draft } = await readySend(['a:ml'], { partnersService: { async list() { return [partner]; } }, webhookDelivery: { async send() { calls++; } } });
+  const telegram = { async sendMessage() { throw Object.assign(new Error('Rejected'), { telegramSafe: true }); } };
+  const sent = await service.send(draft.id, draft, telegram);
+  assert.deepEqual(sent.deliveries.map(item => item.status), ['failed', 'sent']);
+  assert.equal(calls, 1);
+  partner.webhook.enabled = false;
+  await service.send(sent.id, sent, telegram);
+  assert.equal(calls, 1);
+});
 
 test('manual drafts reserve independent Bet IDs and reuse partner delivery and retry handling', async () => {
   const db = database();

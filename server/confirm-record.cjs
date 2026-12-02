@@ -17,11 +17,14 @@ function recordMetadata(source, fields, at) {
   const partner = contexts.length ? partnerFor(message, contexts) : source.partner;
   const game = contexts[0]?.context.game;
   const betAt = iso(message.date) || iso(message.receivedAt);
+  const webhook = message.source === 'webhook';
   return {
     recordVersion: 2, partnerId: partner?.id || `telegram:${message.chatId}`, partnerName: partner?.name || message.chat,
     bettorName: message.senderName || message.from || partner?.name || '',
-    telegramBotId: String(message.botId), telegramChatId: String(message.chatId), telegramChatName: message.chat,
-    telegramMessageId: String(message.messageId), telegramSenderId: message.senderId ? String(message.senderId) : null,
+    ...(webhook ? { source: 'webhook', externalSubmissionId: message.submissionId,
+      notificationBotId: source.notificationBotId, notificationChatId: source.notificationChatId } : {}),
+    telegramBotId: webhook ? null : String(message.botId), telegramChatId: webhook ? null : String(message.chatId), telegramChatName: webhook ? '' : message.chat,
+    telegramMessageId: webhook ? null : String(message.messageId), telegramSenderId: message.senderId ? String(message.senderId) : null,
     telegramSenderName: message.senderName || message.from || '', telegramSenderUsername: message.senderUsername || '',
     betDate: easternDate(betAt), betAt, receivedAt: iso(message.receivedAt),
     gameAt: iso(game?.begin_at), sport: game?.sport || '', league: game?.league || '',

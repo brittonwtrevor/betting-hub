@@ -29,6 +29,7 @@ function createHandler({ username, password, directory, requireHttps = true, upc
   }
   const root = fs.realpathSync(directory);
   const expected = digest(`${username}:${password}`);
+  const webhookLimits = new Map();
 
   function reply(response, status, body, extraHeaders = {}, head = false) {
     response.writeHead(status, {
@@ -56,6 +57,41 @@ function createHandler({ username, password, directory, requireHttps = true, upc
     const secure = request.socket?.encrypted || request.headers['x-forwarded-proto'] === 'https';
     if (requireHttps && !secure) {
       return reply(response, 426, 'Open Betting Hub over HTTPS.\n', {}, head);
+    }
+
+    // Only this endpoint uses partner-scoped credentials. Dashboard routes keep
+    // their existing Basic authentication and browser write protection.
+    const incomingWebhook = /^\/api\/webhooks\/partners\/([a-zA-Z0-9_-]{1,100})\/confirms$/.exec(rawPath);
+    if (incomingWebhook) {
+      const json = (status, value, headers = {}) => reply(response, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8', ...headers }, head);
+      if (request.method !== 'POST') return json(405, { message: 'Use POST to submit a bet.' }, { Allow: 'POST' });
+      if (!partnersService || !confirmsService) return json(503, { message: 'Webhook submissions are unavailable.' });
+      const bearer = /^Bearer ([a-f0-9]{64})$/i.exec(request.headers.authorization || '');
+      if (!bearer) return json(401, { message: 'A partner webhook bearer token is required.' });
+      try {
+        const partner = await partnersService.authenticateWebhook(incomingWebhook[1], bearer[1]);
+        const time = Date.now();
+        let limit = webhookLimits.get(partner.id);
+        if (!limit || limit.until <= time) { limit = { until: time + 60000, count: 0 }; webhookLimits.set(partner.id, limit); }
+        if (++limit.count > 60) return json(429, { message: 'Limit of 60 webhook requests per minute reached. Retry with the same submissionId.' }, { 'Retry-After': '60' });
+        if (webhookLimits.size > 1000) for (const [key, item] of webhookLimits) if (item.until <= time) webhookLimits.delete(key);
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) return json(415, { message: 'Webhook submissions require JSON.' });
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of request) {
+          size += Buffer.byteLength(chunk);
+          if (size > 32768) return json(413, { message: 'This webhook submission is too large.' });
+          chunks.push(Buffer.from(chunk));
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+        catch { return json(400, { message: 'Invalid webhook JSON.' }); }
+        const result = await confirmsService.submitWebhook(partner, body);
+        return json(result.duplicate ? 200 : 202, result);
+      } catch (error) {
+        if (error.partnerSafe || error.confirmSafe || error.telegramSafe) return json(error.status || 400, { message: error.message });
+        return json(503, { message: 'Unable to accept this submission. Retry with the same submissionId.' });
+      }
     }
 
     const authorization = request.headers.authorization || '';
@@ -384,8 +420,8 @@ if (require.main === module) {
     const upcomingGamesService = require('./lol.cjs').createUpcomingGamesService();
     const feedHealthService = require('./feed-health.cjs').createFeedHealthService();
     const hockeyGamesService = require('./hockey.cjs').createHockeyGamesService();
-    const sendsService = require('./sends.cjs').createSendsService();
     const partnersService = require('./partners.cjs').createPartnersService();
+    const sendsService = require('./sends.cjs').createSendsService({ partnersService });
     const projectTasksService = require('./project-tasks.cjs').createProjectTasksService();
     const telegramService = require('./telegram.cjs').createTelegramService();
     const partnerMessagesService = require('./partner-messages.cjs').createPartnerMessagesService({ partnersService, telegramService });

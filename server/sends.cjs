@@ -2,6 +2,7 @@ const { createHash, randomUUID, randomInt } = require('node:crypto');
 const { mysqlOptions } = require('./lol.cjs');
 const { allMarkets, gameDescription } = require('../src/features/bets/markets');
 const { chatId } = require('./telegram.cjs');
+const { createWebhookDelivery } = require('./webhook-delivery.cjs');
 const invalid = message => Object.assign(new Error(message), { status: 400 });
 function text(value, max = 200, required = false) {
   if (value == null && !required) return '';
@@ -100,9 +101,18 @@ function telegramText(draft, { includeGoalies = false } = {}) {
   return message;
 }
 function requireIdle(draft) {
-  if (draft.deliveries?.some(delivery => delivery.status === 'sending')) throw Object.assign(new Error('A Telegram send is in progress or awaiting delivery confirmation. Refresh Sends and check the partner chat.'), { status: 409 });
+  if (draft.deliveries?.some(delivery => delivery.status === 'sending')) throw Object.assign(new Error('A send is in progress or awaiting delivery confirmation. Refresh Sends and check delivery status.'), { status: 409 });
 }
-function createSendsService({ env = process.env, createPool, now = () => new Date(), makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
+function webhookPayload(draft, partner, deliveryId, message, sentAt) {
+  const timestamp = draft.game.begin_at?.replace(' ', 'T');
+  const start = timestamp ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp) ? timestamp : `${timestamp}Z`) : null;
+  return { event: 'bet.sent', version: 1, deliveryId, betId: draft.betId, partnerId: partner.id, partnerName: partner.name, sentAt,
+    match: draft.manualText ? null : `${draft.game.team_a} vs ${draft.game.team_b}`,
+    gameDate: start ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(start) : null,
+    sport: draft.game.sport, league: draft.game.league || '', instructions: draft.manualText || message,
+    markets: draft.markets.map(({ id, label, line, playTo }) => ({ id, label, line, playTo })), notes: draft.notes, text: message };
+}
+function createSendsService({ env = process.env, createPool, partnersService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
   let pool;
   let schema;
   async function database() {
@@ -222,6 +232,7 @@ function createSendsService({ env = process.env, createPool, now = () => new Dat
     },
     async send(id, input, telegram) {
       if (!telegram) throw invalid('Configure the Telegram bot in DigitalOcean runtime settings first.');
+      const partners = partnersService ? await partnersService.list() : null;
       // Reserve delivery in a committed transaction before contacting Telegram. The
       // fingerprint prevents repeat clicks/retries from duplicating confirmed sends.
       const prepared = await transaction(async connection => {
@@ -230,6 +241,12 @@ function createSendsService({ env = process.env, createPool, now = () => new Dat
         if (input?.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before sending.'), { status: 409 });
         requireIdle(decode(row));
         const next = editDraft(await identify(connection, decode(row)), input);
+        if (partners) next.recipients = next.recipients.map(recipient => {
+          const partner = partners.find(item => item.id === recipient.id || item.legacyIds?.includes(recipient.id));
+          if (!partner) throw invalid('A selected partner no longer exists. Refresh Sends.');
+          return { id: partner.id, name: partner.name, telegramChannel: partner.telegramChannel, webhook: partner.webhook };
+        });
+        next.recipients = [...new Map(next.recipients.map(partner => [partner.id, partner])).values()];
         if (!next.recipients.length) throw invalid('Select at least one partner / Telegram group before sending.');
         const destinations = new Map();
         for (const partner of next.recipients) {
@@ -253,6 +270,16 @@ function createSendsService({ env = process.env, createPool, now = () => new Dat
           else deliveries.push(delivery);
           pending.push(delivery);
         }
+        for (const partner of next.recipients.filter(item => item.webhook?.enabled)) {
+          const channel = partner.webhook.url;
+          const key = createHash('sha256').update(`webhook\n${partner.id}\n${channel}\n${fingerprint}`).digest('hex');
+          const previous = deliveries.find(delivery => delivery.key === key);
+          if (previous?.status === 'sent') continue;
+          const payload = previous?.payload || webhookPayload(next, partner, key, message, now().toISOString());
+          const delivery = { key, transport: 'webhook', partnerId: partner.id, name: partner.name, channel, payload, status: 'sending', attemptedAt: now().toISOString() };
+          if (previous) deliveries.splice(deliveries.indexOf(previous), 1, delivery); else deliveries.push(delivery);
+          pending.push(delivery);
+        }
         const draft = { ...next, deliveries, updatedAt: now().toISOString(), revision: row.revision + 1 };
         await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), id]);
         return { draft, pending, message };
@@ -261,10 +288,17 @@ function createSendsService({ env = process.env, createPool, now = () => new Dat
       for (const delivery of prepared.pending) {
         let outcome;
         try {
-          const result = await telegram.sendMessage({ chatId: delivery.channel, text: prepared.message });
-          outcome = { status: 'sent', sentAt: now().toISOString(), messageId: result.message.messageId, ...(result.message.chatId ? { chatId: String(result.message.chatId) } : {}) };
+          if (delivery.transport === 'webhook') {
+            await webhookDelivery.send({ url: delivery.channel, deliveryId: delivery.key, payload: delivery.payload });
+            outcome = { status: 'sent', sentAt: now().toISOString(), error: null };
+          } else {
+            const result = await telegram.sendMessage({ chatId: delivery.channel, text: prepared.message });
+            outcome = { status: 'sent', sentAt: now().toISOString(), error: null, messageId: result.message.messageId, ...(result.message.chatId ? { chatId: String(result.message.chatId) } : {}) };
+          }
         } catch (error) {
-          outcome = { status: error.deliveryUncertain || !error.telegramSafe ? 'uncertain' : 'failed', error: error.telegramSafe ? error.message : 'Delivery could not be confirmed. Check the partner chat before sending again.' };
+          outcome = delivery.transport === 'webhook'
+            ? { status: 'failed', error: error.webhookSafe ? error.message : 'Webhook delivery failed. Retry uses the same delivery ID.' }
+            : { status: error.deliveryUncertain || !error.telegramSafe ? 'uncertain' : 'failed', error: error.telegramSafe ? error.message : 'Delivery could not be confirmed. Check the partner chat before sending again.' };
         }
         draft = await transaction(async connection => {
           const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);

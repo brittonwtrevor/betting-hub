@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { normalizeTelegramChannel } from './telegram';
 import { listPartnerPayments, savePartnerPayment, usePartners } from './usePartners';
 import PartnerPaymentForm from './PartnerPaymentForm';
+import PartnerWebhooks from './PartnerWebhooks';
 import { fullSplitBps, splitAmount, splitError, splitToBps } from './split';
 import { downloadCsv } from '../../utils/downloadCsv';
 import { EmptyState, InfoNote, Panel, SearchField, Segments, StatGrid } from '../../components/ui';
@@ -272,6 +273,7 @@ export default function PartnersPage({ partners: connectedPartners = [], bets, p
         {partnerSplit.error && <p role="alert">{partnerSplit.error}</p>}
       </form>}
     </section>}
+    {selected && savedPartners.has(selected.id) && <PartnerWebhooks key={selected.id} partner={selected} onSave={registry.save} disabled={saving || registry.loading} />}
     <StatGrid className="partner-stat-grid" items={[
       selected ? { label: 'Bet records', value: String(scopedBets.length), note: `${selected.name} · ${scopedPayments.length} payment records`, icon: 'users' } : { label: 'Partners', value: String(partners.length), note: 'Select a partner to see their ledger', icon: 'users' },
       { label: 'Open exposure', value: currency(sum(partner => balance(partner, 'openExposure'))), icon: 'layers' },

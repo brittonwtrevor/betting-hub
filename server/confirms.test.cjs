@@ -95,6 +95,7 @@ function fixture(options = {}) {
   } };
   const telegramReceiver = { async readInbox({ forParsing }) {
     assert.equal(forParsing, true);
+    if (options.receiverFailure) throw new Error('Telegram inbox unavailable');
     return { messages: messages.filter(message => data.sources[sourceId(message)]?.update_id !== message.updateId).map(copy), receiver: { lastPolledAt: time.toISOString() } };
   } };
   const parser = { configured: () => configured, model: () => 'test-cheap-model', async parse(message) {
@@ -103,12 +104,71 @@ function fixture(options = {}) {
     return { ...validateExtraction(options.extraction || extraction, message), model: 'test-cheap-model', usage: { inputTokens: 500, outputTokens: 100 } };
   } };
   const makeService = () => createConfirmsService({ env: { LOL_DO_DB_HOST: 'test', LOL_DO_DB_USER: 'test', LOL_DO_DB_PASSWORD: 'test', LOL_DO_DB_NAME: 'test' },
-    telegramReceiver, parser, partnersService: options.partnersService, createPool: () => pool, now: () => time, makeId: () => `bet-${++nextId}`, logger: { error() {} },
+    telegramReceiver, parser, telegramService: options.telegramService, partnersService: options.partnersService, createPool: () => pool, now: () => time, makeId: () => `bet-${++nextId}`, logger: { error() {} },
     sendsService: options.sendsService ?? { async findByBetIds(ids) { return ids.filter(id => ['HAN187', 'BOS145'].includes(id)).map(betId => ({ betId })); } },
   });
   return { service: makeService(), makeService, get data() { return data; }, get parseCalls() { return parseCalls; }, trace,
     setFailure(value) { failure = value; }, setMessages(value) { messages = value; }, setConfigured(value) { configured = value; }, setTime(value) { time = new Date(value); } };
 }
+
+test('webhook submissions share AI parsing, reports, raw text, and the configured receipt queue without duplicating retries', async () => {
+  const f = fixture({ telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
+    sendsService: { async findByBetIds(ids) { return ids[0] === 'HAN187' ? [{ betId: 'HAN187', context }] : []; } } });
+  f.setMessages([]);
+  const partner = { id: 'trevor', name: 'Trevor', telegramChannel: '-5550868176', webhook: { confirmationChannel: '@confirmation_channel' } };
+  const input = { submissionId: 'external-fill-1', betId: 'han187', text: 'HAN187 $1 -110 ML', bettorName: 'External bettor', placedAt: '2026-11-04T18:17:00Z', partnerId: 'attacker' };
+  const submitted = await f.service.submitWebhook(partner, input);
+  assert.equal(submitted.duplicate, false);
+  assert.equal(submitted.status, 'pending');
+  assert.equal((await f.makeService().submitWebhook(partner, input)).duplicate, true);
+  await assert.rejects(f.service.submitWebhook(partner, { ...input, text: 'HAN187 $200 -110 ML' }), { status: 409 });
+  await f.service.tick();
+  const { sources } = await f.service.list();
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].status, 'parsed');
+  assert.equal(sources[0].bets[0].partnerId, 'trevor');
+  assert.equal(sources[0].bets[0].bettorName, 'External bettor');
+  assert.equal(sources[0].bets[0].telegramMessageId, null);
+  assert.equal(sources[0].bets[0].source, 'webhook');
+  assert.equal(sources[0].bets[0].rawResponse, input.text);
+  const receipt = Object.values(f.data.receipts)[0];
+  assert.equal(receipt.chat_id, '@confirmation_channel');
+  assert.equal(receipt.bot_id, '1');
+  assert.equal((await f.service.listReportBets())[0].partnerId, 'trevor');
+  assert.equal((await f.service.submitWebhook(partner, input)).status, 'parsed');
+  await f.makeService().tick();
+  assert.equal(f.parseCalls, 1);
+  assert.equal(Object.keys(f.data.bets).length, 1);
+  assert.equal(Object.keys(f.data.receipts).length, 1);
+});
+
+test('incoming webhook rejects other partner contexts and invalid submissions before queuing AI', async () => {
+  const f = fixture({ telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
+    sendsService: { async findByBetIds() { return [{ betId: 'HAN187', context }]; } } });
+  f.setMessages([]);
+  const input = { submissionId: 'fill-1', betId: 'HAN187', text: '$1 -110 ML' };
+  const partner = { id: 'outsider', name: 'Other', telegramChannel: '@other_channel' };
+  await assert.rejects(f.service.submitWebhook(partner, input), { status: 403 });
+  for (const edit of [{ submissionId: '../bad' }, { betId: 'bad' }, { text: '' }, { placedAt: 'yesterday' }, { bettorName: '' }]) await assert.rejects(f.service.submitWebhook(partner, { ...input, ...edit }), { status: 400 });
+  assert.equal(Object.keys(f.data.sources).length, 0);
+  assert.equal(f.parseCalls, 0);
+});
+
+test('simultaneous webhook retries create one durable source and processing continues during Telegram receiver failure', async () => {
+  const f = fixture({ receiverFailure: true, telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
+    sendsService: { async findByBetIds() { return [{ betId: 'HAN187', context }]; } } });
+  const partner = { id: 'trevor', name: 'Trevor', telegramChannel: '-5550868176' };
+  const input = { submissionId: 'concurrent-fill', betId: 'HAN187', text: 'HAN187 $1 -110 ML' };
+  const results = await Promise.all([f.service.submitWebhook(partner, input), f.service.submitWebhook(partner, input)]);
+  assert.equal(results.filter(item => !item.duplicate).length, 1);
+  assert.equal(new Set(results.map(item => item.sourceId)).size, 1);
+  await f.service.tick();
+  const { sources, receiver } = await f.service.list();
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].status, 'parsed');
+  assert.equal(sources[0].bets.length, 1);
+  assert.match(receiver.error, /unavailable/);
+});
 
 test('imports, parses, and persists multiple bets once across repeated reads and server restarts', async () => {
   const f = fixture({ extraction: { bets: [extraction.bets[0], { ...extraction.bets[0], bet: 'Spread -1.5', risk: 200, odds: 150 }], issues: [] } });
@@ -343,6 +403,115 @@ test('manual entry uses the selected eligible Bet ID from a multi-ID reply', asy
   await assert.rejects(f.service.addManual(source.id, { revision: source.revision, betId: 'BOS999' }), /unavailable for manual entry/);
   const added = await f.service.addManual(source.id, { revision: source.revision, betId: 'BOS145' });
   assert.deepEqual([added.betId, added.game, added.bet, added.sport], ['BOS145', 'Boston vs Toronto', 'Boston ML', 'hockey']);
+});
+
+test('failed parsing queues one actionable Telegram alert across automatic retries, manual retries, and restarts', async () => {
+  const f = fixture({ parse: async () => { throw Object.assign(new Error('Private provider response'), { confirmSafe: true, retryable: true }); } });
+  await f.service.tick();
+  let [source] = (await f.service.list()).sources;
+  assert.equal(source.status, 'error');
+  assert.equal(source.bets.length, 0);
+  assert.equal(source.message.text, original.text);
+  assert.equal(source.failureNotifications[0].status, 'pending');
+  const [alert] = Object.values(f.data.receipts);
+  assert.equal(alert.kind, 'failure');
+  assert.equal(alert.bet_row_id, null);
+  assert.equal(alert.bot_id, '1');
+  assert.equal(alert.chat_id, original.chatId);
+  assert.match(JSON.parse(alert.payload).text, /Bet ID: HAN187\n.*couldn't parse.*No bet was logged/);
+  assert.doesNotMatch(JSON.parse(alert.payload).text, /Private provider response/);
+  f.setTime('2026-11-04T18:20:00.000Z');
+  await f.makeService().tick();
+  [source] = (await f.service.list()).sources;
+  await f.service.retry(source.id, { revision: source.revision });
+  await f.service.tick();
+  assert.equal(f.parseCalls, 3);
+  assert.equal(Object.keys(f.data.receipts).length, 1);
+});
+
+test('an empty AI extraction alerts the submitter while successful fills only receive their log receipt', async () => {
+  const empty = fixture({ extraction: { bets: [], issues: ['Could not identify a wager.'] } });
+  await empty.service.tick();
+  const [source] = (await empty.service.list()).sources;
+  assert.equal(source.status, 'review');
+  assert.equal(source.bets.length, 0);
+  assert.deepEqual(Object.values(empty.data.receipts).map(receipt => receipt.kind), ['failure']);
+  const success = fixture();
+  await success.service.tick();
+  assert.deepEqual(Object.values(success.data.receipts).map(receipt => receipt.kind), ['logged']);
+});
+
+test('unmatched IDs in configured partner chats alert without AI and a corrected Telegram edit can be parsed', async () => {
+  const f = fixture({ configured: false, partnersService: { async list() { return [{ id: 'trevor', name: 'Trevor', telegramChannel: original.chatId }]; } } });
+  f.setMessages([{ ...original, text: 'BAD999 ML -110 $100', candidateBetIds: ['BAD999'], betIds: [], contexts: [] }]);
+  await f.service.tick();
+  await f.makeService().tick();
+  let [source] = (await f.service.list()).sources;
+  assert.equal(source.status, 'review');
+  assert.equal(source.partner.id, 'trevor');
+  assert.deepEqual(source.eligibleBetIds, []);
+  assert.equal(f.parseCalls, 0);
+  const [receipt] = Object.values(f.data.receipts);
+  assert.match(JSON.parse(receipt.payload).text, /Bet ID: BAD999\n.*couldn't match.*not logged/);
+  assert.equal(Object.keys(f.data.receipts).length, 1);
+  f.setConfigured(true);
+  f.setMessages([{ ...original, updateId: 43, candidateBetIds: ['HAN187'], receivedAt: '2026-11-04T18:20:00.000Z' }]);
+  await f.service.tick();
+  [source] = (await f.service.list()).sources;
+  assert.equal(source.status, 'parsed');
+  assert.equal(source.bets.length, 1);
+  assert.equal(JSON.parse(receipt.payload).updateId, 42);
+});
+
+test('unknown IDs never notify unrelated chats, bot receipts, or messages without a Bet ID', async () => {
+  const f = fixture({ partnersService: { async list() { return [{ id: 'trevor', name: 'Trevor', telegramChannel: '@trevor_partner' }]; } } });
+  f.setMessages([
+    { ...original, chatId: '-999', chat: 'trevor_partner', candidateBetIds: ['BAD999'], betIds: [], contexts: [] },
+    { ...original, chatUsername: 'Trevor_Partner', senderId: '1', candidateBetIds: ['BAD999'], betIds: [], contexts: [] },
+    { ...original, chatUsername: 'Trevor_Partner', isOwnBot: true, candidateBetIds: ['BAD999'], betIds: [], contexts: [] },
+    { ...original, chatUsername: 'Trevor_Partner', text: 'hello', candidateBetIds: [], betIds: [], contexts: [] },
+  ]);
+  await f.service.tick();
+  assert.equal(Object.keys(f.data.sources).length, 0);
+  assert.equal(Object.keys(f.data.receipts).length, 0);
+  assert.equal(f.parseCalls, 0);
+});
+
+test('mixed matched and unmatched IDs keep valid fills and warn only about unavailable IDs', async () => {
+  const f = fixture();
+  f.setMessages([{ ...original, candidateBetIds: ['HAN187', 'BAD999'], text: `${original.text}\nBAD999 ML -110 $10` }]);
+  await f.service.tick();
+  const [source] = (await f.service.list()).sources;
+  assert.equal(source.status, 'review');
+  assert.equal(source.bets.length, 1);
+  const alert = Object.values(f.data.receipts).find(receipt => receipt.kind === 'failure');
+  assert.match(JSON.parse(alert.payload).text, /Bet ID: BAD999/);
+  assert.doesNotMatch(JSON.parse(alert.payload).text, /HAN187/);
+});
+
+test('a failed extraction cannot warn after a manual correction wins', async () => {
+  let rejectParse;
+  const f = fixture({ parse: () => new Promise((resolve, reject) => { rejectParse = reject; }) });
+  const work = f.service.tick();
+  while (!rejectParse) await new Promise(resolve => setImmediate(resolve));
+  const [processing] = (await f.service.list()).sources;
+  await f.service.addManual(processing.id, { revision: processing.revision });
+  rejectParse(new Error('Provider failed'));
+  await work;
+  assert.equal((await f.service.list()).sources[0].status, 'manual');
+  assert.equal(Object.keys(f.data.receipts).length, 0);
+});
+
+test('a warning queue failure rolls back the error transition and recovers with the processing lease', async () => {
+  const f = fixture({ parse: async () => { throw new Error('Provider failed'); } });
+  f.setFailure(sql => sql.startsWith('INSERT INTO hub_confirm_notifications'));
+  await f.service.tick();
+  assert.equal(Object.values(f.data.sources)[0].status, 'processing');
+  assert.equal(Object.keys(f.data.receipts).length, 0);
+  f.setFailure(null); f.setTime('2026-11-04T18:20:00.000Z');
+  await f.service.tick();
+  assert.equal(Object.values(f.data.sources)[0].status, 'error');
+  assert.equal(Object.keys(f.data.receipts).length, 1);
 });
 
 test('retryable failures back off and stop at three attempts; a manual retry can requeue an empty reply', async () => {

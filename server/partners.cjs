@@ -1,8 +1,32 @@
-const { randomUUID } = require('node:crypto');
+const { randomUUID, randomBytes, createHash, timingSafeEqual } = require('node:crypto');
+const { webhookUrl } = require('./webhook-delivery.cjs');
+const { chatId } = require('./telegram.cjs');
 const { mysqlOptions } = require('./lol.cjs');
 const { normalizeTelegramChannel } = require('../src/features/partners/telegram');
 const { fullSplitBps, splitError, splitToBps } = require('../src/features/partners/split');
 const invalid = (message, status = 400) => Object.assign(new Error(message), { status, partnerSafe: true });
+const tokenDigest = value => createHash('sha256').update(value).digest();
+function requireConfirmationChannel(webhook, telegramChannel) {
+  if (!webhook?.incomingEnabled) return;
+  try { chatId(webhook.confirmationChannel || telegramChannel); }
+  catch { throw invalid('Add a valid Telegram confirmation channel before enabling incoming webhooks.'); }
+}
+function webhookSettings(input) {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.enabled !== 'boolean' || typeof input.incomingEnabled !== 'boolean') throw invalid('Choose the incoming and outgoing webhook settings.');
+  if (typeof input.url !== 'string' || input.url.length > 2048) throw invalid('Enter a valid webhook URL.');
+  let url = input.url.trim();
+  try { if (url) url = webhookUrl(url); } catch (error) { throw invalid(error.message); }
+  if (input.enabled && !url) throw invalid('Enter the partner webhook URL before enabling delivery.');
+  let confirmationChannel;
+  try { confirmationChannel = normalizeTelegramChannel(input.confirmationChannel || ''); }
+  catch (error) { throw invalid(error.message); }
+  try { if (confirmationChannel) chatId(confirmationChannel); }
+  catch { throw invalid('Use a numeric chat ID or public @channel for webhook confirmations.'); }
+  return { enabled: input.enabled, url, incomingEnabled: input.incomingEnabled, confirmationChannel };
+}
+const savedWebhook = row => row.webhook_settings ? (typeof row.webhook_settings === 'string' ? JSON.parse(row.webhook_settings) : row.webhook_settings)
+  : { enabled: false, url: '', incomingEnabled: false, confirmationChannel: '' };
 function normalize(input, requireId = false) {
   if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 200) throw invalid('Enter a partner name (maximum 200 characters).');
   if ((requireId || input.id !== undefined) && (typeof input.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(input.id))) throw invalid('Invalid partner ID.');
@@ -12,10 +36,13 @@ function normalize(input, requireId = false) {
   catch (error) { throw invalid(error.message); }
   const splitBps = input.splitPercent === undefined ? undefined : splitToBps(input.splitPercent);
   if (splitBps === null) throw invalid(splitError);
-  return { id: input.id, name: input.name.trim(), telegramChannel, splitBps };
+  const webhook = webhookSettings(input.webhook);
+  requireConfirmationChannel(webhook, telegramChannel);
+  return { id: input.id, name: input.name.trim(), telegramChannel, splitBps, webhook };
 }
 const record = row => ({ id: row.id, name: row.name, telegramChannel: row.telegram_channel,
   splitPercent: row.split_bps / 100,
+  webhook: savedWebhook(row), webhookTokenConfigured: !!row.webhook_token_hash,
   revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at });
 const paymentRecord = row => ({ id: row.id, partnerId: row.partner_id, direction: row.direction,
   amount: row.amount_cents / 100, reference: row.reference, date: row.recorded_at, status: 'Complete' });
@@ -42,6 +69,7 @@ function createPartnersService({ env = process.env, createPool, now = () => new 
       id VARCHAR(100) NOT NULL PRIMARY KEY, name VARCHAR(200) NOT NULL,
       name_key VARCHAR(200) NOT NULL, telegram_channel VARCHAR(200) NOT NULL DEFAULT '',
       split_bps SMALLINT UNSIGNED NOT NULL DEFAULT 10000,
+      webhook_settings JSON NULL, webhook_token_hash CHAR(64) NULL,
       revision INT NOT NULL DEFAULT 1, created_at VARCHAR(24) NOT NULL, updated_at VARCHAR(24) NOT NULL,
       UNIQUE KEY partner_names (name_key)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
@@ -49,6 +77,13 @@ function createPartnersService({ env = process.env, createPool, now = () => new 
       if (!columns.length) {
         try { await pool.query('ALTER TABLE hub_partners ADD COLUMN split_bps SMALLINT UNSIGNED NOT NULL DEFAULT 10000'); }
         catch (error) { if (error.code !== 'ER_DUP_FIELDNAME') throw error; }
+      }
+      for (const [name, type] of [['webhook_settings', 'JSON NULL'], ['webhook_token_hash', 'CHAR(64) NULL']]) {
+        const [found] = await pool.query(`SHOW COLUMNS FROM hub_partners LIKE '${name}'`);
+        if (!found.length) {
+          try { await pool.query(`ALTER TABLE hub_partners ADD COLUMN ${name} ${type}`); }
+          catch (error) { if (error.code !== 'ER_DUP_FIELDNAME') throw error; }
+        }
       }
       await pool.query(`CREATE TABLE IF NOT EXISTS hub_partner_aliases (
         legacy_id VARCHAR(100) NOT NULL PRIMARY KEY, partner_id VARCHAR(100) NOT NULL,
@@ -85,11 +120,23 @@ function createPartnersService({ env = process.env, createPool, now = () => new 
     const at = now().toISOString();
     const id = partner.id || makeId();
     const splitBps = partner.splitBps ?? fullSplitBps;
-    await db.execute('INSERT INTO hub_partners (id, name, name_key, telegram_channel, split_bps, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [id, partner.name, partner.name.toLowerCase(), partner.telegramChannel, splitBps, at, at]);
-    return { id, name: partner.name, telegramChannel: partner.telegramChannel, splitPercent: splitBps / 100, revision: 1, createdAt: at, updatedAt: at };
+    const webhook = partner.webhook || savedWebhook({});
+    const webhookToken = webhook.incomingEnabled ? randomBytes(32).toString('hex') : null;
+    await db.execute('INSERT INTO hub_partners (id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, partner.name, partner.name.toLowerCase(), partner.telegramChannel, splitBps, at, at, JSON.stringify(webhook), webhookToken ? tokenDigest(webhookToken).toString('hex') : null]);
+    return { id, name: partner.name, telegramChannel: partner.telegramChannel, splitPercent: splitBps / 100, webhook,
+      webhookTokenConfigured: !!webhookToken, ...(webhookToken ? { webhookToken } : {}), revision: 1, createdAt: at, updatedAt: at };
   }
   return {
+    async authenticateWebhook(id, token) {
+      const db = await database();
+      const [[row]] = await db.execute('SELECT * FROM hub_partners WHERE id = ?', [id]);
+      const expected = Buffer.from(row?.webhook_token_hash || '0'.repeat(64), 'hex');
+      const supplied = tokenDigest(typeof token === 'string' ? token : '');
+      if (!timingSafeEqual(expected, supplied) || !row?.webhook_token_hash || !savedWebhook(row).incomingEnabled) throw invalid('Invalid webhook credentials or incoming webhooks disabled.', 401);
+      const [aliases] = await db.execute('SELECT legacy_id FROM hub_partner_aliases WHERE partner_id = ?', [row.id]);
+      return { ...record(row), legacyIds: aliases.map(alias => alias.legacy_id) };
+    },
     async listPayments() {
       const db = await paymentsDatabase();
       const [rows] = await db.query('SELECT * FROM hub_partner_payments ORDER BY recorded_at DESC, id DESC');
@@ -127,7 +174,8 @@ function createPartnersService({ env = process.env, createPool, now = () => new 
           // Retrying a completed create is safe; it never edits the existing row.
           if (existing) {
             if (existing.name !== partner.name || existing.telegram_channel !== partner.telegramChannel ||
-                (partner.splitBps !== undefined && existing.split_bps !== partner.splitBps)) {
+                (partner.splitBps !== undefined && existing.split_bps !== partner.splitBps) ||
+                (partner.webhook && JSON.stringify(savedWebhook(existing)) !== JSON.stringify(partner.webhook))) {
               throw invalid('This partner ID is already saved. Refresh partners before editing.', 409);
             }
             return record(existing);
@@ -145,9 +193,14 @@ function createPartnersService({ env = process.env, createPool, now = () => new 
         if (existing.revision !== input.revision) throw invalid('This partner changed on another screen. Refresh partners before saving.', 409);
         const at = now().toISOString();
         const splitBps = partner.splitBps ?? existing.split_bps;
-        await db.execute('UPDATE hub_partners SET name = ?, name_key = ?, telegram_channel = ?, split_bps = ?, revision = revision + 1, updated_at = ? WHERE id = ?',
-          [partner.name, partner.name.toLowerCase(), partner.telegramChannel, splitBps, at, id]);
+        const webhook = partner.webhook ?? savedWebhook(existing);
+        requireConfirmationChannel(webhook, partner.telegramChannel);
+        const webhookToken = input.rotateWebhookToken === true || (webhook.incomingEnabled && !existing.webhook_token_hash) ? randomBytes(32).toString('hex') : null;
+        const tokenHash = webhookToken ? tokenDigest(webhookToken).toString('hex') : existing.webhook_token_hash || null;
+        await db.execute('UPDATE hub_partners SET name = ?, name_key = ?, telegram_channel = ?, split_bps = ?, revision = revision + 1, updated_at = ?, webhook_settings = ?, webhook_token_hash = ? WHERE id = ?',
+          [partner.name, partner.name.toLowerCase(), partner.telegramChannel, splitBps, at, JSON.stringify(webhook), tokenHash, id]);
         return { id, name: partner.name, telegramChannel: partner.telegramChannel, splitPercent: splitBps / 100,
+          webhook, webhookTokenConfigured: !!tokenHash, ...(webhookToken ? { webhookToken } : {}),
           revision: existing.revision + 1, createdAt: existing.created_at, updatedAt: at };
       });
     },

@@ -59,6 +59,34 @@ beforeEach(() => {
 });
 afterEach(() => { delete global.fetch; window.localStorage.clear(); });
 
+test('webhook-enabled partners show both delivery outcomes when sending a bet', async () => {
+  window.history.replaceState(null, '', '/#/bets');
+  saved = [{ id: 'draft-1', betId: 'CHI145', manualText: 'Chiefs -3.5 at -110', game: { sport: 'other' },
+    markets: [], recipients: [], notes: '', revision: 1, createdAt: new Date().toISOString() }];
+  const fallback = fetch.getMockImplementation();
+  fetch.mockImplementation(async (url, options) => {
+    if (url === '/api/partners') return response({ partners: [{ id: 'sam', name: 'Sam', telegramChannel: '-100123', revision: 1,
+      webhook: { enabled: true, url: 'https://partner.example/bets' } }] });
+    if (url.endsWith('/send')) {
+      const body = JSON.parse(options.body);
+      return response({ draft: { ...body, revision: 2, deliveries: [
+        { key: 'telegram', name: 'Sam', channel: '-100123', status: 'sent', sentAt: new Date().toISOString() },
+        { key: 'webhook', transport: 'webhook', name: 'Sam', channel: 'https://partner.example/bets', status: 'failed', error: 'Webhook returned HTTP 503.' },
+      ] } });
+    }
+    return fallback(url, options);
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const card = await screen.findByRole('article', { name: 'Manual bet' });
+  await user.click(await within(card).findByRole('checkbox', { name: /Sam/ }));
+  await user.click(within(card).getByRole('button', { name: 'Send bet' }));
+  expect(await within(card).findByText('Check delivery status below.')).toBeInTheDocument();
+  const deliveries = within(card).getByRole('list', { name: 'Delivery status' });
+  expect(deliveries).toHaveTextContent('Sam (-100123) · Sent');
+  expect(deliveries).toHaveTextContent('Sam · Webhook (partner.example) · Failed: Webhook returned HTTP 503.');
+});
+
 test('creates and sends a manual bet with an assigned ID and edited instructions', async () => {
   window.history.replaceState(null, '', '/#/bets');
   const user = userEvent.setup();

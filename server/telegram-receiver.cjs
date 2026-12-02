@@ -157,29 +157,38 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
       timer.unref?.();
       void poll();
     },
-    async readInbox({ forParsing = false } = {}) {
+    async readInbox({ forParsing = false, partnerChannels = [] } = {}) {
       const config = await telegramService.getConfig();
       if (!config.configured) return { messages: [], updateCount: 0, fetchedAt: now().toISOString(), receiver: { intervalMs: POLL_INTERVAL_MS, error: lastLocalError } };
       const db = await database();
       const botId = String(config.bot.id);
+      const channels = forParsing ? [...new Set(partnerChannels.filter(Boolean).map(channel => channel.toLowerCase()))] : [];
+      const placeholders = channels.map(() => '?').join(', ');
       const [rows] = await db.execute(`SELECT inbox.*, COALESCE((SELECT JSON_ARRAYAGG(bets.bet_id)
         FROM hub_telegram_message_bets bets WHERE bets.bot_id = inbox.bot_id AND bets.update_id = inbox.update_id), JSON_ARRAY()) AS matched_bet_ids,
         COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT('betId', context.bet_id, 'draftId', context.draft_id, 'context', context.send_context))
         FROM hub_telegram_message_bets context WHERE context.bot_id = inbox.bot_id AND context.update_id = inbox.update_id), JSON_ARRAY()) AS send_contexts
         FROM hub_telegram_inbox inbox WHERE bot_id = ? AND message_id IS NOT NULL
-        AND EXISTS (SELECT 1 FROM hub_telegram_message_bets linked
+        AND (EXISTS (SELECT 1 FROM hub_telegram_message_bets linked
           WHERE linked.bot_id = inbox.bot_id AND linked.update_id = inbox.update_id AND (
             JSON_CONTAINS(JSON_EXTRACT(linked.send_context, '$.recipients[*].telegramChannel'), JSON_QUOTE(CAST(inbox.chat_id AS CHAR)))
             OR JSON_CONTAINS(LOWER(JSON_EXTRACT(linked.send_context, '$.recipients[*].telegramChannel')),
               JSON_QUOTE(LOWER(CONCAT('@', JSON_UNQUOTE(JSON_EXTRACT(inbox.raw_update, CONCAT('$.', inbox.kind, '.chat.username')))))))
             OR JSON_CONTAINS(JSON_EXTRACT(linked.send_context, '$.deliveries[*].chatId'), JSON_QUOTE(CAST(inbox.chat_id AS CHAR)))
-          ))
+          ))${channels.length ? ` OR (JSON_LENGTH(inbox.candidate_bet_ids) > 0 AND (
+            CAST(inbox.chat_id AS CHAR) IN (${placeholders}) OR
+            LOWER(CONCAT('@', JSON_UNQUOTE(JSON_EXTRACT(inbox.raw_update, CONCAT('$.', inbox.kind, '.chat.username'))))) IN (${placeholders})
+          ))` : ''})
         ${forParsing ? `AND NOT EXISTS (SELECT 1 FROM hub_confirm_sources imported WHERE imported.bot_id = inbox.bot_id
           AND imported.chat_id = inbox.chat_id AND imported.message_id = inbox.message_id AND imported.update_id = inbox.update_id)
         AND NOT EXISTS (SELECT 1 FROM hub_telegram_inbox newer WHERE newer.bot_id = inbox.bot_id AND newer.chat_id = inbox.chat_id
           AND newer.message_id = inbox.message_id AND (newer.received_at > inbox.received_at
-          OR (newer.received_at = inbox.received_at AND newer.update_id > inbox.update_id)))` : ''}
-        ORDER BY received_at DESC, update_id DESC LIMIT 100`, [botId]);
+          OR (newer.received_at = inbox.received_at AND newer.update_id > inbox.update_id)))
+        AND NOT EXISTS (SELECT 1 FROM hub_confirm_notifications receipt WHERE receipt.bot_id = inbox.bot_id
+          AND (receipt.chat_id = CAST(inbox.chat_id AS CHAR) OR LOWER(receipt.chat_id) =
+            LOWER(CONCAT('@', JSON_UNQUOTE(JSON_EXTRACT(inbox.raw_update, CONCAT('$.', inbox.kind, '.chat.username'))))))
+          AND (receipt.telegram_message_id = inbox.message_id OR JSON_UNQUOTE(JSON_EXTRACT(receipt.payload, '$.text')) = inbox.raw_text))` : ''}
+        ORDER BY received_at DESC, update_id DESC LIMIT 100`, [botId, ...channels, ...channels]);
       const [[state]] = await db.execute('SELECT * FROM hub_telegram_poll_state WHERE bot_id = ?', [botId]);
       const messages = rows.map(row => {
         const update = parseJson(row.raw_update);
@@ -190,6 +199,7 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
           chatId: String(row.chat_id), chatUsername: message.chat?.username || '', chat: message.chat?.title || message.chat?.username || message.chat?.first_name || 'Unknown chat',
           from: message.from?.username || [message.from?.first_name, message.from?.last_name].filter(Boolean).join(' ') || message.sender_chat?.title || '',
           senderId: message.from?.id == null ? null : String(message.from.id),
+          isOwnBot: String(message.from?.id) === botId || String(message.via_bot?.id) === botId,
           senderName: message.from ? [message.from.first_name, message.from.last_name].filter(Boolean).join(' ') : '',
           senderUsername: message.from?.username || '',
           text: row.raw_text, hasMedia: !message.text && !!(message.photo || message.document || message.video || message.voice || message.audio || message.sticker),

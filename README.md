@@ -47,11 +47,13 @@ Click a LoL game row or its Team A name in League of Legends or Trading Dashboar
 
 **Active Bets → Confirms** (`#/bets?tab=confirms`) shows partner fills and refreshes every 10 seconds. Eligible replies must contain a recognized six-character send ID **and** originate in a partner chat listed in that send's archived recipients or resolved delivery chat IDs. Matching uses numeric chat IDs or public usernames, never display titles. Unrelated messages remain archived but do not appear in Confirms. Each reply retains its original raw text and originating partner; each reported fill becomes a separate row with editable **BETID, GAME, TEAM, BET, RISK, ODDS**, a grade, and P/L. Search includes those fields, partner/chat, sender, and message text. Existing `#/telegram` bookmarks open Confirms; no separate Telegram settings tab is needed.
 
-The server extracts context from the original send and uses AI only to interpret the reply. It never substitutes a play-to price for reported odds. Missing or ambiguous fields are left blank and marked for review. **Save** persists field changes and grades; polling preserves unsaved form edits and stale revision checks prevent overwriting changes from another screen. **Reset edits** restores the saved row. Manual entry works even without an AI key. Later Telegram edits flag review and preserve existing bet corrections and grades; AI retries cannot replace saved rows.
+Submissions with a six-character Bet ID that cannot be matched to a send for their configured partner chat also appear in Confirms for review and queue a Telegram warning to that submitting chat. Matching still uses numeric IDs or public usernames, never chat display titles. Unknown IDs from unrelated chats and messages without an ID remain archived without generating alerts. A mixed submission keeps any valid fills and warns about the unmatched IDs only.
+
+The server extracts context from the original send and uses AI only to interpret the reply. It never substitutes a play-to price for reported odds. Missing or ambiguous fields are left blank and marked for review. When extraction throws an error or returns no bets, a Telegram warning identifies the Bet ID, says that no bet was logged, and asks for the selection, risk, and odds. The warning uses the original bot and chat (or the configured confirmation channel for a webhook submission), and never includes provider errors or private diagnostics. One warning is queued per submitted message version, including across automatic and manual AI retries. Unsent warnings are cancelled when the source has been resolved or edited; outgoing receipts are excluded from the parser backlog to prevent notification loops. **Save** persists field changes and grades; polling preserves unsaved form edits and stale revision checks prevent overwriting changes from another screen. **Reset edits** restores the saved row. Manual entry works even without an AI key. Later Telegram edits flag review and preserve existing bet corrections and grades; AI retries cannot replace saved rows.
 
 Each bet also stores a read-only **Raw response** snapshot of the Telegram text/caption, displayed in Confirms and Raw Bet Data and included in CSV downloads. Existing bets receive their archived reply text on startup. Bet corrections and later Telegram edits preserve the saved snapshot. Explicit shorthand such as `HAR561 Harvard +2.5 and Chiefs ML parlay +300 $2,500.00` is saved as one parlay with both legs, $2,500 risk and +300 combined odds even if AI returns a straight handicap or separate legs. Other replies mentioning a parlay are sent for review if AI drops the parlay label.
 
-New AI-created fills queue a single-sentence Telegram confirmation containing team, market, risk, and odds, ending with "was logged 🎯". Telegram receipts omit the partner/bettor names, Bet ID, full matchup, and date; those remain stored with the bet. Saving a changed grade/result sends the same compact details with grade and signed net P/L, ending with ✅ for WIN or ❌ for LOSS. Deletion notices end with 🗑. Clearing a grade sends a sentence saying the bet is now ungraded. Each receipt goes to the original reply's numeric chat ID using its original bot, independent of later partner channel edits. Existing historical fills do not generate retroactive log receipts. Manual row additions and edits that do not change the grade/result do not generate messages.
+New AI-created fills queue a single-sentence Telegram confirmation containing team, market, risk, and odds, ending with "was logged 🎯". Telegram receipts omit the partner/bettor names. Saving a changed grade/result sends the same compact details with grade and signed net P/L, ending with ✅ for WIN or ❌ for LOSS, preceded by a header containing **BetID**, **Game Date (ET)**, and the full **Match** name. The game date comes from the saved game start time in Eastern time, rather than the bet submission date; unavailable game dates show "Not provided". Log and deletion receipts omit the Bet ID, date, and full matchup. Deletion notices end with 🗑. Clearing a grade sends the same header with a sentence saying the bet is now ungraded. Each receipt goes to the original reply's numeric chat ID using its original bot, independent of later partner channel edits. Existing historical fills do not generate retroactive log receipts. Manual row additions and edits that do not change the grade/result do not generate messages.
 
 Receipts are saved transactionally with the bet/grade/deletion in `hub_confirm_notifications` and delivered by the background worker every 10 seconds. The outbox keys each event by bet row/revision/type; refreshes and worker restarts cannot repeat confirmed sends. Confirmed Telegram rejections retry up to three times, one minute apart. Timeouts or interrupted sends are marked **Delivery unconfirmed** and never automatically resent, since Telegram has no delivery idempotency key. The latest log/grade delivery status and sanitized failure message appear in Confirms. Deleting a bet cancels queued log/grade receipts and queues a single-sentence notice ending "was deleted from the bet log" to the original partner chat. Deletion delivery status remains visible below the raw reply after the row is removed. Receipt failures cannot erase saved bets or raw replies. The outbox requires CREATE/SELECT/INSERT/UPDATE permissions on the existing database connection.
 
@@ -84,6 +86,62 @@ One card is kept per match and lineup combination. Each card displays a permanen
 Partner Accounting saves partners centrally in `hub_partners` using the existing DigitalOcean `LOL_DO_DB_*` connection (CREATE/SELECT/INSERT/UPDATE). Records include a stable ID, name, Telegram channel, revision, and created/updated timestamps. Additions and channel edits are acknowledged only after database commit. Partners persist across browser refreshes, different devices, deployments, and app restarts. **Refresh partners** reloads the shared registry; **Refresh Sends** also reloads destinations. Partner changes do not send Telegram messages by themselves or alter historical bets/payment balances.
 
 The first visit to Partner Accounting or Sends imports legacy browser partners, retaining their IDs. A stale browser backup never overwrites a newer saved channel. If another browser used a different ID for the same name, `hub_partner_aliases` retains that old ID for historical joins and Sends resolves it to the central partner. Local backups are removed only after successful import and readback; failed imports keep the backup. New partner records are not stored only in local storage. `GET/HEAD/POST /api/partners`, `PATCH /api/partners/:id`, and `POST /api/partners/import` require authentication and HTTPS; writes require same-site JSON and `X-Betting-Hub: partners`, and updates reject stale revisions.
+
+## Partner webhooks
+
+In **Partner Accounting**, select a saved partner and open **Edit webhooks**. Outgoing bet delivery and incoming confirmation access are enabled separately and are disabled by default. Existing partner channel and split edits preserve these settings.
+
+For outgoing delivery, enable **Also send bets to this partner’s webhook** and save their public HTTPS URL. Clicking the existing Send button delivers to each selected partner’s Telegram channel and enabled webhook. Each destination has its own persisted result. Sending again skips successful deliveries and retries failed webhook deliveries with the original payload and `Idempotency-Key`; the receiving system must deduplicate that key. Telegram’s existing uncertain-delivery protection remains in effect. Redirects and private/local network targets are rejected, and the validated public DNS address is pinned for the request. Webhook requests time out after 10 seconds. These are manual retries through Send; no recurring webhook sender is added.
+
+Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: bet.sent`, and `Idempotency-Key: DELIVERY_ID`. The payload has this shape:
+
+```json
+{
+  "event": "bet.sent",
+  "version": 1,
+  "deliveryId": "stable-delivery-id",
+  "betId": "HAN187",
+  "partnerId": "saved-partner-id",
+  "partnerName": "Partner name",
+  "sentAt": "2026-12-02T17:00:00.000Z",
+  "match": "Team A vs Team B",
+  "gameDate": "2026-12-02",
+  "sport": "hockey",
+  "league": "NCAA",
+  "instructions": "The bet instructions",
+  "markets": [{ "id": "a:ml", "label": "Team A ML", "line": "", "playTo": "-110" }],
+  "notes": "",
+  "text": "The same complete message sent to Telegram"
+}
+```
+
+`gameDate` is the game’s Eastern calendar date. Manual sends have null `match` and `gameDate`, an empty `markets` array, and their free-text instructions. Model fair prices and webhook access keys are excluded from outgoing payloads.
+
+For incoming submissions, enable **Allow incoming bet confirmations** and choose the **Confirmation Telegram channel** (blank uses the partner’s Telegram channel). Saving generates a private access key, displayed once. The server stores only its SHA-256 hash. **Replace webhook access key** immediately revokes the old key; disabling incoming confirmations also blocks it. The partner’s endpoint is displayed in the same panel:
+
+```http
+POST /api/webhooks/partners/PARTNER_ID/confirms
+Authorization: Bearer PARTNER_WEBHOOK_ACCESS_KEY
+Content-Type: application/json
+```
+
+```json
+{
+  "submissionId": "external-fill-123",
+  "betId": "HAN187",
+  "text": "HAN187 Team A ML $500 -110",
+  "bettorName": "Optional bettor name",
+  "placedAt": "2026-12-02T17:00:00Z"
+}
+```
+
+`submissionId`, `betId`, and `text` are required; `bettorName` and `placedAt` are optional. Use a unique submission ID for each fill and reuse it only for retries. The BetID must belong to a retained Sends card selecting that authenticated partner. Partner attribution comes from the key and archived send, never from supplied text or AI output. This first version accepts text submissions; images continue through the Telegram intake.
+
+A new submission returns HTTP **202** with `{ "sourceId": "...", "submissionId": "...", "status": "pending", "duplicate": false }`. This means durably queued, not yet AI confirmed. An identical retry returns **200** and the current parsing status; reuse with different details returns **409**. Requests are capped at 32 KB and 60 per minute per partner per server instance. Only this endpoint accepts partner bearer authentication; dashboard APIs retain their existing login requirements.
+
+Webhook submissions enter the existing confirmation source queue and AI worker. Parsed bets appear in Confirms, reports, and accounting with the same validation and review behavior as Telegram replies. Raw text and the external submission ID are preserved; the UI labels their source **Webhook**. Saved AI fills queue the usual logged receipt to the configured Telegram channel, with subsequent grade/delete receipts using that saved destination. AI errors and empty extractions do not send a success receipt. Existing model and Telegram configuration are reused. Telegram receiving failures do not prevent processing queued webhook submissions.
+
+Startup adds `webhook_settings` and `webhook_token_hash` to `hub_partners`, allows null Telegram source identifiers for webhook jobs, and widens notification chat IDs to support public channel usernames. These migrations require ALTER permission and preserve existing records.
 
 ## Telegram bot connection
 
@@ -132,7 +190,7 @@ Before deploying this change, configure these variables in DigitalOcean under th
 
 Save the variables, then deploy the new code. If the service has an explicit Run Command, set it to `yarn start` or `npm start`. A command that directly runs `serve` bypasses the password gate.
 
-The server refuses to start when credentials are missing. Existing deployments are not protected until the new server is deployed successfully. `/healthz` is the only unauthenticated endpoint and returns only `ok` for platform health checks.
+The server refuses to start when credentials are missing. Existing deployments are not protected until the new server is deployed successfully. `/healthz` returns only `ok` without authentication for platform health checks. Partner webhook intake requires its own scoped bearer key; all other routes require the app login.
 
 Production traffic requires HTTPS through DigitalOcean's proxy. For a local preview of the built app only, set `APP_ALLOW_HTTP=true` alongside test credentials. Keep that option unset in DigitalOcean. The `yarn dev` development server is separate from the production password gate.
 

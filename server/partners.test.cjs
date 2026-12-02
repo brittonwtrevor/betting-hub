@@ -15,6 +15,7 @@ function fixture() {
     async execute(sql, p) {
       if (fail === true || fail && p?.[0] === fail) throw new Error('private-host password=secret');
       if (sql.startsWith('SELECT * FROM hub_partner_payments')) return [[payments[p[0]]].filter(Boolean).map(copy)];
+      if (sql.startsWith('SELECT legacy_id FROM')) return [Object.entries(aliases).filter(([, partner]) => partner === p[0]).map(([legacy_id]) => ({ legacy_id }))];
       if (sql.startsWith('SELECT legacy_id')) return [[aliases[p[0]] ? { partner_id: aliases[p[0]] } : undefined].filter(Boolean)];
       if (sql.startsWith('SELECT')) return [[sql.includes('name_key =') ? Object.values(rows).find(row => row.name_key === p[0]) : rows[p[0]]].filter(Boolean).map(copy)];
       if (sql.startsWith('INSERT INTO hub_partner_aliases')) { aliases[p[0]] = p[1]; return [{}]; }
@@ -26,12 +27,12 @@ function fixture() {
         return [{ affectedRows: 1 }];
       }
       if (sql.startsWith('INSERT')) {
-        const [id, name, name_key, telegram_channel, split_bps, created_at, updated_at] = p;
+        const [id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash] = p;
         if (rows[id] || Object.values(rows).some(row => row.name_key === name_key)) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
-        rows[id] = { id, name, name_key, telegram_channel, split_bps, created_at, updated_at, revision: 1 };
+        rows[id] = { id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash, revision: 1 };
       } else if (sql.startsWith('UPDATE')) {
-        const [name, name_key, telegram_channel, split_bps, updated_at, id] = p;
-        Object.assign(rows[id], { name, name_key, telegram_channel, split_bps, updated_at, revision: rows[id].revision + 1 });
+        const [name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, id] = p;
+        Object.assign(rows[id], { name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, revision: rows[id].revision + 1 });
       } else throw new Error(`Unexpected SQL: ${sql}`);
       return [{ affectedRows: 1 }];
     },
@@ -56,6 +57,41 @@ test('partners and channel edits survive service restart with stable IDs and rev
   assert.equal((await f.restart().list())[0].telegramChannel, '-5550868176');
   await assert.rejects(f.service.update(partner.id, partner), error => error.status === 409);
   await assert.rejects(f.service.add({ name: 'trevor' }), error => error.status === 409);
+});
+
+test('partner webhook settings persist, keys are shown once, and rotation and disable revoke access', async () => {
+  const f = fixture();
+  const webhook = { enabled: true, url: 'https://partner.example/bets', incomingEnabled: true, confirmationChannel: '@confirm_channel' };
+  const partner = await f.service.add({ id: 'main', name: 'Sam', telegramChannel: '@sam_channel', webhook });
+  assert.match(partner.webhookToken, /^[a-f0-9]{64}$/);
+  const [saved] = await f.restart().list();
+  assert.deepEqual(saved.webhook, webhook);
+  assert.equal(saved.webhookToken, undefined);
+  assert.equal(saved.webhookTokenConfigured, true);
+  assert.equal((await f.restart().authenticateWebhook('main', partner.webhookToken)).id, 'main');
+  await f.service.importLegacy({ partners: [{ id: 'legacy-sam', name: 'Sam' }] });
+  assert.deepEqual((await f.service.authenticateWebhook('main', partner.webhookToken)).legacyIds, ['legacy-sam']);
+  await assert.rejects(f.service.authenticateWebhook('main', 'bad'), { status: 401 });
+  await assert.rejects(f.service.authenticateWebhook('missing', partner.webhookToken), { status: 401 });
+  const edited = await f.service.update('main', { ...saved, telegramChannel: '@new_channel' });
+  assert.deepEqual(edited.webhook, webhook);
+  assert.equal(edited.webhookToken, undefined);
+  const rotated = await f.service.update('main', { ...edited, rotateWebhookToken: true });
+  await assert.rejects(f.service.authenticateWebhook('main', partner.webhookToken), { status: 401 });
+  assert.equal((await f.service.authenticateWebhook('main', rotated.webhookToken)).id, 'main');
+  await f.service.update('main', { ...rotated, webhook: { ...webhook, incomingEnabled: false } });
+  await assert.rejects(f.service.authenticateWebhook('main', rotated.webhookToken), { status: 401 });
+});
+
+test('webhook settings reject unsafe URLs and require a destination before accepting incoming bets', async () => {
+  const f = fixture();
+  const webhook = { enabled: true, url: 'https://127.0.0.1/bets', incomingEnabled: false, confirmationChannel: '' };
+  await assert.rejects(f.service.add({ name: 'Sam', webhook }), { status: 400 });
+  await assert.rejects(f.service.add({ name: 'Sam', webhook: { ...webhook, enabled: false, url: '', incomingEnabled: true } }), { status: 400 });
+  const partner = await f.service.add({ name: 'Sam', telegramChannel: '@sam_channel' });
+  const enabled = await f.service.update(partner.id, { ...partner, webhook: { ...webhook, url: '', enabled: false, incomingEnabled: true } });
+  assert.match(enabled.webhookToken, /^[a-f0-9]{64}$/);
+  await assert.rejects(f.service.update(partner.id, { ...enabled, telegramChannel: '' }), { status: 400 });
 });
 
 test('partner splits persist with decimal precision and retain archived partner IDs', async () => {

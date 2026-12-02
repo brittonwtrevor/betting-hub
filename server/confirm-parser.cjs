@@ -2,16 +2,21 @@ const { confirmationTeam, normalizeFields, totalGoalsTeam } = require('../src/fe
 const DEFAULT_MODEL = 'mistral-3-14B';
 const safe = (message, retryable = false) => Object.assign(new Error(message), { confirmSafe: true, status: 502, retryable });
 function partnerMatches(context, message) {
+  if (message.source === 'webhook') return context?.recipients?.some(partner => partner.id === message.partnerId);
   const chatId = String(message.chatId);
   const username = message.chatUsername ? `@${message.chatUsername.toLowerCase()}` : null;
   return context?.recipients?.some(partner => partner.telegramChannel === chatId || (username && partner.telegramChannel?.toLowerCase() === username))
     || context?.deliveries?.some(delivery => String(delivery.chatId) === chatId);
 }
 function eligibleContexts(message) {
-  if (message.senderId != null && String(message.senderId) === String(message.botId)) return [];
+  if (message.isOwnBot || (message.senderId != null && String(message.senderId) === String(message.botId))) return [];
   return (message.contexts || []).filter(item => item.context?.game && partnerMatches(item.context, message));
 }
 function partnerFor(message, contexts) {
+  if (message.source === 'webhook') {
+    const partner = contexts.flatMap(item => item.context.recipients || []).find(item => item.id === message.partnerId);
+    return { id: message.partnerId, name: partner?.name || message.chat };
+  }
   for (const { context } of contexts) {
     const channels = new Set([String(message.chatId), message.chatUsername ? `@${message.chatUsername.toLowerCase()}` : '',
       ...(context.deliveries || []).filter(item => String(item.chatId) === String(message.chatId)).map(item => item.channel?.toLowerCase())]);

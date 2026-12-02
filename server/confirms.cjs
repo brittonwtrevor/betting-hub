@@ -6,6 +6,7 @@ const { createConfirmParser, eligibleContexts, partnerFor, defaultFields, savedP
 const { recordMetadata, migrateRecords, iso } = require('./confirm-record.cjs');
 const { createConfirmNotifications } = require('./confirm-notifications.cjs');
 const { originalFill } = require('./original-fill.cjs');
+const { chatId } = require('./telegram.cjs');
 const decode = value => typeof value === 'string' ? JSON.parse(value) : value;
 const fail = (message, status = 400) => Object.assign(new Error(message), { status, confirmSafe: true });
 const sourceId = message => createHash('sha256').update(JSON.stringify([String(message.botId), String(message.chatId), String(message.messageId)])).digest('hex');
@@ -25,13 +26,17 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
     if (!pool) pool = (createPool || require('mysql2/promise').createPool)(mysqlOptions(env));
     if (!schema) schema = (async () => {
       await pool.query(`CREATE TABLE IF NOT EXISTS hub_confirm_sources (
-        id CHAR(64) PRIMARY KEY, bot_id BIGINT NOT NULL, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
-        update_id BIGINT NOT NULL, revision INT NOT NULL DEFAULT 1, status VARCHAR(16) NOT NULL,
+        id CHAR(64) PRIMARY KEY, bot_id BIGINT NULL, chat_id BIGINT NULL, message_id BIGINT NULL,
+        update_id BIGINT NULL, revision INT NOT NULL DEFAULT 1, status VARCHAR(16) NOT NULL,
         payload JSON NOT NULL, attempts INT NOT NULL DEFAULT 0, retry_at_ms BIGINT NOT NULL DEFAULT 0,
         lease_until_ms BIGINT NOT NULL DEFAULT 0, last_error TEXT NULL,
         created_at VARCHAR(24) NOT NULL, updated_at VARCHAR(24) NOT NULL,
         UNIQUE KEY telegram_message (bot_id, chat_id, message_id), INDEX pending_sources (status, retry_at_ms)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      const [sourceColumns] = await pool.query('SHOW COLUMNS FROM hub_confirm_sources');
+      if (sourceColumns.some(column => ['bot_id', 'chat_id', 'message_id', 'update_id'].includes(column.Field) && column.Null === 'NO')) {
+        await pool.query('ALTER TABLE hub_confirm_sources MODIFY bot_id BIGINT NULL, MODIFY chat_id BIGINT NULL, MODIFY message_id BIGINT NULL, MODIFY update_id BIGINT NULL');
+      }
       await pool.query(`CREATE TABLE IF NOT EXISTS hub_confirm_bets (
         id VARCHAR(36) PRIMARY KEY, source_id CHAR(64) NOT NULL, revision INT NOT NULL DEFAULT 1,
         payload JSON NOT NULL, created_at VARCHAR(24) NOT NULL, updated_at VARCHAR(24) NOT NULL,
@@ -61,28 +66,47 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
   }
   async function sync() {
     await database();
-    const inbox = await telegramReceiver.readInbox({ forParsing: true });
+    let inbox, partners;
+    try {
+      partners = await partnersService?.list() ?? [];
+      inbox = await telegramReceiver.readInbox({ forParsing: true, partnerChannels: partners.map(partner => partner.telegramChannel) });
+    }
+    catch { return { error: 'Telegram receiving is unavailable. Saved submissions remain available.' }; }
     for (const message of inbox.messages) {
+      if (message.isOwnBot || (message.senderId != null && String(message.senderId) === String(message.botId))) continue;
       const contexts = eligibleContexts(message);
-      if (!contexts.length) continue;
+      const channels = [String(message.chatId), message.chatUsername ? `@${message.chatUsername.toLowerCase()}` : ''];
+      const partner = contexts.length ? partnerFor(message, contexts) : partners.find(partner => partner.telegramChannel && channels.includes(partner.telegramChannel.toLowerCase()));
+      if (!contexts.length && (!partner || !(message.candidateBetIds || message.betIds)?.length)) continue;
       const id = sourceId(message);
       const at = now().toISOString();
       await transaction(async connection => {
-        const payload = { message, partner: partnerFor(message, contexts), issues: [] };
+        const payload = { message, partner: { id: partner.id, name: partner.name, chatId: String(message.chatId) }, issues: [] };
+        const unmatchedIssue = 'The Bet ID could not be matched to a bet sent to this partner chat. Check the ID before entering the bet.';
         await connection.execute(`INSERT INTO hub_confirm_sources
           (id, bot_id, chat_id, message_id, update_id, status, payload, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
         [id, message.botId, message.chatId, message.messageId, message.updateId, JSON.stringify(payload), at, at]);
         const [[row]] = await connection.execute('SELECT * FROM hub_confirm_sources WHERE id = ? FOR UPDATE', [id]);
-        if (Number(row.update_id) === Number(message.updateId)) return;
+        if (Number(row.update_id) === Number(message.updateId)) {
+          if (!contexts.length && row.status === 'pending') {
+            payload.issues = [unmatchedIssue];
+            await connection.execute('UPDATE hub_confirm_sources SET status = ?, payload = ?, revision = revision + 1, lease_until_ms = 0, last_error = NULL, updated_at = ? WHERE id = ?',
+              ['review', JSON.stringify(payload), at, id]);
+            await notifications.enqueueFailure(connection, id, row.revision + 1, payload, 'unmatched');
+          }
+          return;
+        }
         const previous = decode(row.payload);
         // A stale concurrent sync must never restore an older edit.
         if (previous.message.receivedAt > message.receivedAt || (previous.message.receivedAt === message.receivedAt && previous.message.updateId > message.updateId)) return;
         const [bets] = await connection.execute('SELECT * FROM hub_confirm_bets WHERE source_id = ?', [id]);
         payload.issues = bets.length ? ['Telegram reply edited. Existing bets and grades were kept; review them against the latest raw reply.'] : [];
+        if (!contexts.length && !bets.length) payload.issues.push(unmatchedIssue);
         await connection.execute(`UPDATE hub_confirm_sources SET update_id = ?, payload = ?, status = ?, revision = revision + 1,
           attempts = 0, retry_at_ms = 0, lease_until_ms = 0, last_error = NULL, updated_at = ? WHERE id = ?`,
-        [message.updateId, JSON.stringify(payload), bets.length ? 'review' : 'pending', at, id]);
+        [message.updateId, JSON.stringify(payload), bets.length || !contexts.length ? 'review' : 'pending', at, id]);
+        if (!contexts.length && !bets.length) await notifications.enqueueFailure(connection, id, row.revision + 1, payload, 'unmatched');
         await history(connection, id, null, 'telegram_edit', previous, payload);
       });
     }
@@ -127,15 +151,25 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
             if (current.revision !== source.revision || current.status !== 'processing' || existing.length) return;
             for (const fields of result.bets) await insertBet(tx, source.id, fields, 'AI');
             const payload = { ...decode(current.payload), issues: result.issues, model: result.model, usage: result.usage };
-            const status = !result.bets.length || result.issues.length || result.bets.some(bet => !bet.complete) ? 'review' : 'parsed';
+            const matched = new Set(eligibleContexts(payload.message).map(item => item.betId));
+            const unmatched = (payload.message.candidateBetIds || payload.message.betIds || []).filter(id => !matched.has(id));
+            if (unmatched.length) payload.issues = [...payload.issues, `Bet ID not available for this partner chat: ${unmatched.join(', ')}.`];
+            const status = !result.bets.length || payload.issues.length || result.bets.some(bet => !bet.complete) ? 'review' : 'parsed';
             await tx.execute('UPDATE hub_confirm_sources SET status = ?, payload = ?, revision = revision + 1, lease_until_ms = 0, last_error = NULL, updated_at = ? WHERE id = ?',
               [status, JSON.stringify(payload), now().toISOString(), source.id]);
+            if (!result.bets.length) await notifications.enqueueFailure(tx, source.id, source.revision + 1, payload, 'parse');
+            else if (unmatched.length) await notifications.enqueueFailure(tx, source.id, source.revision + 1, payload, 'unmatched', unmatched);
           });
         } catch (error) {
           const message = error.confirmSafe ? error.message : 'AI extraction could not be saved. The raw reply is preserved.';
-          await connection.execute(`UPDATE hub_confirm_sources SET status = 'error', last_error = ?, retry_at_ms = ?,
-            attempts = ?, lease_until_ms = 0, updated_at = ? WHERE id = ? AND revision = ? AND status = 'processing'`,
-          [message, now().getTime() + 60000, error.retryable ? Number(source.attempts) + 1 : 3, now().toISOString(), source.id, source.revision]);
+          await transaction(async tx => {
+            const [[current]] = await tx.execute('SELECT * FROM hub_confirm_sources WHERE id = ? FOR UPDATE', [source.id]);
+            if (current.revision !== source.revision || current.status !== 'processing') return;
+            await tx.execute(`UPDATE hub_confirm_sources SET status = 'error', last_error = ?, retry_at_ms = ?,
+              attempts = ?, lease_until_ms = 0, updated_at = ? WHERE id = ? AND revision = ? AND status = 'processing'`,
+            [message, now().getTime() + 60000, error.retryable ? Number(source.attempts) + 1 : 3, now().toISOString(), source.id, source.revision]);
+            await notifications.enqueueFailure(tx, source.id, source.revision, decode(current.payload), 'parse');
+          });
         }
       }
       workerError = null;
@@ -171,6 +205,54 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
   }
   return {
     tick,
+    async submitWebhook(partner, input) {
+      if (!input || typeof input !== 'object' || Array.isArray(input) ||
+          typeof input.submissionId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(input.submissionId) ||
+          typeof input.betId !== 'string' || !/^[A-Z]{3}\d{3}$/i.test(input.betId) ||
+          typeof input.text !== 'string' || !input.text.trim() || input.text.length > 16000) {
+        throw fail('Provide submissionId (1–100 letters, numbers, _, ., :, or -), betId, and text (up to 16,000 characters).');
+      }
+      if (input.bettorName !== undefined && (typeof input.bettorName !== 'string' || !input.bettorName.trim() || input.bettorName.length > 200)) throw fail('bettorName must contain 1–200 characters.');
+      if (input.placedAt !== undefined && (typeof input.placedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(input.placedAt) || !iso(input.placedAt))) throw fail('placedAt must be an ISO timestamp with a timezone.');
+      const submission = { submissionId: input.submissionId, betId: input.betId.toUpperCase(), text: input.text.trim(),
+        bettorName: input.bettorName?.trim() || '', placedAt: input.placedAt ? iso(input.placedAt) : null };
+      const id = createHash('sha256').update(JSON.stringify(['webhook', partner.id, submission.submissionId])).digest('hex');
+      const requestHash = createHash('sha256').update(JSON.stringify(submission)).digest('hex');
+      const receipt = row => {
+        const payload = decode(row.payload);
+        if (payload.requestHash !== requestHash) throw fail('This submissionId was already used with different bet details.', 409);
+        return { sourceId: id, submissionId: submission.submissionId, status: row.status, duplicate: true };
+      };
+      const db = await database();
+      const [[existing]] = await db.execute('SELECT * FROM hub_confirm_sources WHERE id = ?', [id]);
+      if (existing) return receipt(existing);
+      const [send] = await sendsService.findByBetIds([submission.betId]);
+      const recipient = send?.context?.recipients?.find(item => item.id === partner.id || partner.legacyIds?.includes(item.id));
+      if (!recipient) throw fail('This BetID is not available for this partner.', 403);
+      const config = await telegramService?.getConfig();
+      if (!config?.configured || !config.bot?.id) throw fail('Configure the Telegram bot before accepting webhook submissions.', 503);
+      let notificationChatId;
+      try { notificationChatId = chatId(partner.webhook?.confirmationChannel || partner.telegramChannel); }
+      catch { throw fail('Configure a valid Telegram confirmation channel for this partner.', 503); }
+      const at = now().toISOString();
+      // Preserve the archived send while resolving a legacy partner alias once.
+      const context = { ...send.context, recipients: send.context.recipients.map(item => item === recipient ? { ...item, id: partner.id, name: partner.name } : item) };
+      const message = { source: 'webhook', submissionId: submission.submissionId, partnerId: partner.id,
+        chat: partner.name, from: submission.bettorName || partner.name, senderName: submission.bettorName || partner.name,
+        date: submission.placedAt || at, receivedAt: at, text: submission.text,
+        betIds: [submission.betId], contexts: [{ ...send, context }] };
+      const payload = { message, partner: { id: partner.id, name: partner.name }, issues: [], requestHash,
+        ingestionId: randomUUID(), notificationBotId: String(config.bot.id), notificationChatId };
+      return transaction(async connection => {
+        await connection.execute(`INSERT INTO hub_confirm_sources
+          (id, bot_id, chat_id, message_id, update_id, status, payload, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
+        [id, null, null, null, null, JSON.stringify(payload), at, at]);
+        const [[row]] = await connection.execute('SELECT * FROM hub_confirm_sources WHERE id = ? FOR UPDATE', [id]);
+        const result = receipt(row);
+        return { ...result, duplicate: decode(row.payload).ingestionId !== payload.ingestionId };
+      });
+    },
     start() {
       if (timer) return;
       stopping = false;
@@ -268,6 +350,8 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
           const sports = [...new Set(contexts.map(item => item.context.game.sport).filter(Boolean))];
           sources.push({ id: row.id, revision: row.revision, status: row.status, ...payload, sports, eligibleBetIds: contexts.map(item => item.betId),
             error: row.last_error, deletedBetCount: savedBets.filter(bet => bet.fields.deletedAt).length,
+            failureNotifications: receipts.filter(receipt => receipt.kind === 'failure').map(receipt => ({ id: receipt.id,
+              status: receipt.status, error: receipt.last_error, updatedAt: receipt.updated_at })),
             deletionNotifications: receipts.filter(receipt => receipt.kind === 'delete' && byBet.has(receipt.bet_row_id))
               .map(receipt => ({ id: receipt.id, kind: receipt.kind, status: receipt.status, error: receipt.last_error, updatedAt: receipt.updated_at,
                 betId: byBet.get(receipt.bet_row_id).betId })),

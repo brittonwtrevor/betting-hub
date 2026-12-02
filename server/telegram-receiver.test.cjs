@@ -42,15 +42,25 @@ function fixture(options = {}) {
       const row = saved.inbox[`${p[0]}:${p[1]}`];
       return [[row].filter(item => item && String(item.chat_id) === String(p[2]) && String(item.message_id) === String(p[3]))];
     } else if (sql.startsWith('SELECT inbox.')) {
-      assert.match(sql, /AND EXISTS/);
+      assert.match(sql, /EXISTS/);
       assert.match(sql, /JSON_CONTAINS/);
-      return [Object.values(saved.inbox).filter(row => row.message_id != null && String(row.bot_id) === p[0] && Object.values(saved.bets).some(bet => {
+      return [Object.values(saved.inbox).filter(row => {
+        if (row.message_id == null || String(row.bot_id) !== p[0]) return false;
+        const message = JSON.parse(row.raw_update)[row.kind];
+        const channels = p.slice(1);
+        const unmatchedPartner = JSON.parse(row.candidate_bet_ids).length &&
+          (channels.includes(String(row.chat_id)) || channels.includes(`@${message.chat?.username}`.toLowerCase()));
+        if (sql.includes('hub_confirm_notifications receipt') && options.receipts?.some(receipt => String(receipt.botId) === String(row.bot_id)
+          && (receipt.chatId === String(row.chat_id) || receipt.chatId.toLowerCase() === `@${message.chat?.username}`.toLowerCase())
+          && (receipt.messageId === row.message_id || receipt.text === row.raw_text))) return false;
+        return unmatchedPartner || Object.values(saved.bets).some(bet => {
         if (bet.bot_id !== row.bot_id || bet.update_id !== row.update_id || !bet.send_context) return false;
         const context = JSON.parse(bet.send_context);
         const message = JSON.parse(row.raw_update)[row.kind];
         return context.recipients?.some(partner => partner.telegramChannel === String(row.chat_id) || partner.telegramChannel?.toLowerCase() === `@${message.chat?.username}`.toLowerCase())
           || context.deliveries?.some(delivery => delivery.chatId === String(row.chat_id));
-      })).reverse().slice(0, 100).map(row => ({ ...row,
+        });
+      }).reverse().slice(0, 100).map(row => ({ ...row,
         matched_bet_ids: JSON.stringify(Object.values(saved.bets).filter(bet => bet.bot_id === row.bot_id && bet.update_id === row.update_id).map(bet => bet.bet_id)),
         send_contexts: JSON.stringify(Object.values(saved.bets).filter(bet => bet.bot_id === row.bot_id && bet.update_id === row.update_id).map(bet => ({ betId: bet.bet_id, draftId: bet.draft_id, context: JSON.parse(bet.send_context) }))),
       }))];
@@ -90,6 +100,35 @@ function fixture(options = {}) {
 test('extracts distinct six-character IDs without mistaking larger words for a send', () => {
   assert.deepEqual(extractBetIds('bos145 ML -110 $500, BOS145; BUX234 -1.5 +150 200. BAD999'), ['BOS145', 'BUX234', 'BAD999']);
   assert.deepEqual(extractBetIds('ABOS145 BOS1456 _BOS145 BOS145_'), []);
+});
+
+test('parser backlog includes unmatched IDs only in configured partner chats', async () => {
+  for (const channel of ['-10012345', '@TREVOR_PARTNER']) {
+    const f = fixture({ updates: [update(42, 'BAD999 ML -110 $100'), update(43, 'hello', 'message', { message_id: 11 }),
+      update(44, 'BAD999 ML -110 $100', 'message', { chat: { id: -777, title: 'trevor_partner' } })] });
+    await f.receiver.poll();
+    assert.equal((await f.receiver.readInbox()).messages.length, 0);
+    const { messages } = await f.receiver.readInbox({ forParsing: true, partnerChannels: [channel] });
+    assert.deepEqual(messages.map(message => message.updateId), [42]);
+    assert.deepEqual(messages[0].candidateBetIds, ['BAD999']);
+    assert.deepEqual(messages[0].contexts, []);
+  }
+});
+
+test('bot identity is preserved and outgoing alerts cannot loop back into the parser, including anonymous channel posts', async () => {
+  const alert = '⚠️ Bet ID: BAD999\nPlease check the Bet ID.';
+  const f = fixture({ receipts: [{ botId: '123456789', chatId: '-10012345', messageId: 20, text: alert }], updates: [
+    update(42, alert, 'channel_post', { message_id: 20, from: undefined }),
+    update(43, alert, 'channel_post', { message_id: 21, from: undefined }),
+    update(44, 'BOS145 ML -110 $100', 'message', { from: { id: 123456789, is_bot: true } }),
+  ] });
+  await f.receiver.poll();
+  const { messages } = await f.receiver.readInbox({ forParsing: true, partnerChannels: ['-10012345'] });
+  assert.deepEqual(messages.map(message => message.updateId), [44]);
+  assert.equal(messages[0].isOwnBot, true);
+  const sql = f.trace.findLast(item => item.sql?.startsWith('SELECT inbox.')).sql;
+  assert.match(sql, /receipt.telegram_message_id = inbox.message_id/);
+  assert.match(sql, /JSON_EXTRACT\(receipt.payload, '\$\.text'\)/);
 });
 
 test('archives exact text, full update metadata, and context for all recognized IDs; unmatched messages are preserved', async () => {

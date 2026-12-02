@@ -55,6 +55,7 @@ function groupByBetId(sources) {
     if (!source.bets.length) {
       const betIds = new Set([
         ...(source.eligibleBetIds ?? source.message.betIds ?? []),
+        ...(source.message.candidateBetIds || []),
         ...(source.deletionNotifications || []).map(receipt => receipt.betId).filter(Boolean),
       ]);
       if (!betIds.size) betIds.add('');
@@ -126,13 +127,15 @@ function ConfirmationRow({ bet, onSave, onDelete }) {
 const statusLabels = { pending: 'Waiting for AI', processing: 'Parsing…', parsed: 'AI parsed', review: 'Needs review', error: 'Parsing failed', manual: 'Manual entry' };
 
 function ConfirmationReply({ source, betId, busySource, canRetry, onAction }) {
-  const canAdd = !betId || (source.eligibleBetIds ?? source.message.betIds ?? []).includes(betId);
+  const eligibleIds = source.eligibleBetIds ?? source.message.betIds ?? [];
+  const canAdd = eligibleIds.length > 0 && (!betId || eligibleIds.includes(betId));
   return <div className="confirmation-reply">
-    <div className="confirmation-header"><div><strong>{source.partner?.name || source.message.chat}</strong><small>{source.message.chat} · {source.message.from} · {eastern(source.message.date)} ET</small></div><div><Badge>{statusLabels[source.status] || source.status}</Badge>
-      {!source.bets.length && !source.deletedBetCount && source.status !== 'processing' && <button type="button" className="button button-secondary" disabled={!!busySource || !canRetry} onClick={() => onAction(source, 'retry')}>Retry AI</button>}
+    <div className="confirmation-header"><div><strong>{source.partner?.name || source.message.chat}</strong><small>{source.message.source === 'webhook' ? 'Webhook' : source.message.chat} · {source.message.from} · {eastern(source.message.date)} ET</small></div><div><Badge>{statusLabels[source.status] || source.status}</Badge>
+      {!source.bets.length && !source.deletedBetCount && source.status !== 'processing' && <button type="button" className="button button-secondary" disabled={!!busySource || !canRetry || !eligibleIds.length} onClick={() => onAction(source, 'retry')}>Retry AI</button>}
       {canAdd && <button type="button" className="button button-secondary" disabled={!!busySource} onClick={() => onAction(source, 'manual', betId)}>Add bet manually</button>}</div></div>
-    <details className="confirmation-raw"><summary>Raw reply · {(source.message.betIds || []).join(', ')}</summary><p>{source.message.text || '[Message without text]'}</p></details>
+    <details className="confirmation-raw"><summary>Raw reply · {(source.message.candidateBetIds || source.message.betIds || []).join(', ')}</summary><p>{source.message.text || '[Message without text]'}</p></details>
     {source.error && <p className="sends-error" role="alert">{source.error}</p>}{source.issues?.map((issue, index) => <p className="confirms-note" key={index}>{issue}</p>)}
+    {(source.failureNotifications || []).map(receipt => <p key={receipt.id} className="confirms-note">Telegram submission alert: {receiptStatuses[receipt.status] || receipt.status}{receipt.error ? ` · ${receipt.error}` : ''}</p>)}
     {source.deletedBetCount > 0 && <p className="confirms-note">{source.deletedBetCount} deleted bet{source.deletedBetCount === 1 ? '' : 's'}. Raw reply and history preserved.</p>}
     {(source.deletionNotifications || []).map(receipt => <p key={receipt.id} className="confirms-note">Telegram deletion for {receipt.betId}: {receiptStatuses[receipt.status] || receipt.status}{receipt.error ? ` · ${receipt.error}` : ''}</p>)}
   </div>;
