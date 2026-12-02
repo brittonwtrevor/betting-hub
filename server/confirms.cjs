@@ -21,6 +21,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
   let pool, schema, timer, pending, notificationTimer, notificationPending;
   let stopping = false;
   let workerError = null;
+  let inboxError = null;
   const notifications = createConfirmNotifications({ telegramService, now, logger });
   async function database() {
     if (!pool) pool = (createPool || require('mysql2/promise').createPool)(mysqlOptions(env));
@@ -71,7 +72,15 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
       partners = await partnersService?.list() ?? [];
       inbox = await telegramReceiver.readInbox({ forParsing: true, partnerChannels: partners.map(partner => partner.telegramChannel) });
     }
-    catch { return { error: 'Telegram receiving is unavailable. Saved submissions remain available.' }; }
+    catch (error) {
+      // Driver messages may contain credentials, SQL, or reply text. Keep only
+      // the diagnostic code so an inbox failure can be traced in server logs.
+      const code = /^[A-Z0-9_]+$/.test(error.code || '') ? error.code : 'UNKNOWN';
+      if (inboxError !== code) logger.error(`Telegram confirmation inbox unavailable (${code}).`);
+      inboxError = code;
+      return { error: error.telegramSafe ? error.message : 'Telegram receiving is unavailable. Saved submissions remain available.' };
+    }
+    inboxError = null;
     for (const message of inbox.messages) {
       if (message.isOwnBot || (message.senderId != null && String(message.senderId) === String(message.botId))) continue;
       const contexts = eligibleContexts(message);

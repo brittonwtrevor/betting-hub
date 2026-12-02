@@ -164,6 +164,8 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
       const botId = String(config.bot.id);
       const channels = forParsing ? [...new Set(partnerChannels.filter(Boolean).map(channel => channel.toLowerCase()))] : [];
       const placeholders = channels.map(() => '?').join(', ');
+      // Receipt columns and the connection can have different collations. Compare
+      // chat IDs as bytes, normalize username case, and match echoed text exactly.
       const [rows] = await db.execute(`SELECT inbox.*, COALESCE((SELECT JSON_ARRAYAGG(bets.bet_id)
         FROM hub_telegram_message_bets bets WHERE bets.bot_id = inbox.bot_id AND bets.update_id = inbox.update_id), JSON_ARRAY()) AS matched_bet_ids,
         COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT('betId', context.bet_id, 'draftId', context.draft_id, 'context', context.send_context))
@@ -185,9 +187,9 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
           AND newer.message_id = inbox.message_id AND (newer.received_at > inbox.received_at
           OR (newer.received_at = inbox.received_at AND newer.update_id > inbox.update_id)))
         AND NOT EXISTS (SELECT 1 FROM hub_confirm_notifications receipt WHERE receipt.bot_id = inbox.bot_id
-          AND (receipt.chat_id = CAST(inbox.chat_id AS CHAR) OR LOWER(receipt.chat_id) =
-            LOWER(CONCAT('@', JSON_UNQUOTE(JSON_EXTRACT(inbox.raw_update, CONCAT('$.', inbox.kind, '.chat.username'))))))
-          AND (receipt.telegram_message_id = inbox.message_id OR JSON_UNQUOTE(JSON_EXTRACT(receipt.payload, '$.text')) = inbox.raw_text))` : ''}
+          AND (CAST(receipt.chat_id AS BINARY) = CAST(inbox.chat_id AS BINARY) OR CAST(LOWER(receipt.chat_id) AS BINARY) =
+            CAST(LOWER(CONCAT('@', JSON_UNQUOTE(JSON_EXTRACT(inbox.raw_update, CONCAT('$.', inbox.kind, '.chat.username'))))) AS BINARY))
+          AND (receipt.telegram_message_id = inbox.message_id OR CAST(JSON_UNQUOTE(JSON_EXTRACT(receipt.payload, '$.text')) AS BINARY) = CAST(inbox.raw_text AS BINARY)))` : ''}
         ORDER BY received_at DESC, update_id DESC LIMIT 100`, [botId, ...channels, ...channels]);
       const [[state]] = await db.execute('SELECT * FROM hub_telegram_poll_state WHERE bot_id = ?', [botId]);
       const messages = rows.map(row => {
