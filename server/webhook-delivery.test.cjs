@@ -24,14 +24,22 @@ test('resolves and pins public DNS, posts JSON with the delivery ID, and rejects
       return req;
     } });
   const input = { url: 'https://partner.example/bets', deliveryId: 'delivery-1', payload: { betId: 'ABC123' } };
-  await service.send(input);
+  const success = await service.send(input);
+  assert.equal(success.diagnostic.httpStatus, 204);
+  assert.equal(success.diagnostic.selectedAddress, '8.8.8.8');
   assert.equal(calls[0].options.headers['Idempotency-Key'], input.deliveryId);
   assert.equal(Object.hasOwn(calls[0].options.headers, 'X-Webhook-Secret'), false);
   assert.deepEqual(JSON.parse(calls[0].body), input.payload);
   calls[0].options.lookup('partner.example', {}, (error, address) => { assert.equal(error, null); assert.equal(address, '8.8.8.8'); });
   calls[0].options.lookup('partner.example', { all: true }, (error, addresses) => { assert.equal(error, null); assert.equal(addresses[0].address, '8.8.8.8'); });
   status = 302;
-  await assert.rejects(service.send(input), { message: 'Webhook returned HTTP 302.' });
+  await assert.rejects(service.send(input), error => {
+    assert.equal(error.message, 'Webhook returned HTTP 302.');
+    assert.equal(error.diagnostic.code, 'HTTP_302');
+    assert.equal(error.diagnostic.stage, 'http');
+    assert.equal(error.diagnostic.httpStatus, 302);
+    return true;
+  });
   assert.equal(calls.length, 2);
 });
 
@@ -60,4 +68,76 @@ test('mixed public/private DNS and raw network errors never send to private host
   assert.equal(called, false);
   const broken = createWebhookDelivery({ lookup: async () => { throw new Error('private-host password=secret'); } });
   await assert.rejects(broken.send({ url: 'https://partner.example/bets' }), error => error.webhookSafe && !/secret|private-host/.test(error.message));
+});
+
+test('DNS failures keep native codes, syscall, errno and timing without exposing arbitrary exception details', async () => {
+  let time = 100, requested = false;
+  const service = createWebhookDelivery({ clock: () => time, lookup: async () => {
+    time = 137;
+    throw Object.assign(new Error('private-host password=secret payload=bet-content'), { code: 'ENOTFOUND', errno: -3008, syscall: 'getaddrinfo',
+      headers: { 'X-Webhook-Secret': 'test-only-secret' }, stack: 'private stack trace' });
+  }, request() { requested = true; } });
+  await assert.rejects(service.send({ url: 'https://partner.example/private-path?token=secret', secret: 'test-only-secret', payload: { text: 'bet-content' } }), error => {
+    assert.deepEqual(error.diagnostic, { stage: 'dns', code: 'ENOTFOUND', hostname: 'partner.example', elapsedMs: 37,
+      dnsElapsedMs: 37, port: 443, syscall: 'getaddrinfo', errno: -3008, secretConfigured: true });
+    assert.match(error.message, /ENOTFOUND/);
+    assert.doesNotMatch(JSON.stringify({ message: error.message, diagnostic: error.diagnostic }), /private-host|password|bet-content|test-only-secret|private stack|private-path|token=/);
+    return true;
+  });
+  assert.equal(requested, false);
+  const temporary = createWebhookDelivery({ lookup: async () => { throw Object.assign(new Error('temporary'), { code: 'EAI_AGAIN' }); } });
+  await assert.rejects(temporary.send({ url: 'https://partner.example' }), error => error.diagnostic.code === 'EAI_AGAIN');
+});
+
+test('DNS timeout is distinguishable from a failed lookup and never starts a POST', async () => {
+  let requested = false;
+  const service = createWebhookDelivery({ dnsTimeoutMs: 5, lookup: () => new Promise(() => {}), request() { requested = true; } });
+  await assert.rejects(service.send({ url: 'https://partner.example' }), error => {
+    assert.equal(error.diagnostic.stage, 'dns');
+    assert.equal(error.diagnostic.code, 'DNS_TIMEOUT');
+    assert.equal(error.diagnostic.timeoutMs, 5);
+    assert.match(error.message, /timed out after 5 ms/);
+    return true;
+  });
+  assert.equal(requested, false);
+});
+
+test('connection, TLS, and request errors retain their actual stage and safe native code', async () => {
+  for (const [stage, code, syscall] of [['connect', 'ECONNREFUSED', 'connect'], ['tls', 'ERR_TLS_CERT_ALTNAME_INVALID', undefined], ['request', 'ECONNRESET', 'read']]) {
+    const service = createWebhookDelivery({ lookup: async () => [{ address: '8.8.8.8', family: 4 }], request() {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        const socket = new EventEmitter(); req.emit('socket', socket);
+        if (stage !== 'connect') socket.emit('connect');
+        if (stage === 'request') socket.emit('secureConnect');
+        req.emit('error', Object.assign(new Error('secret request details'), { code, syscall }));
+      };
+      return req;
+    } });
+    await assert.rejects(service.send({ url: 'https://partner.example/bets', deliveryId: 'delivery-1', payload: {} }), error => {
+      assert.equal(error.diagnostic.stage, stage);
+      assert.equal(error.diagnostic.code, code);
+      assert.equal(error.diagnostic.selectedAddress, '8.8.8.8');
+      assert.doesNotMatch(error.message, /secret request details/);
+      return true;
+    });
+  }
+});
+
+test('request timeout records the active stage and destroys the pending connection', async () => {
+  let destroyed = false;
+  const service = createWebhookDelivery({ requestTimeoutMs: 5, lookup: async () => [{ address: '8.8.8.8', family: 4 }], request() {
+    const req = new EventEmitter();
+    req.destroy = () => { destroyed = true; };
+    req.end = () => { const socket = new EventEmitter(); req.emit('socket', socket); socket.emit('connect'); };
+    return req;
+  } });
+  await assert.rejects(service.send({ url: 'https://partner.example', payload: {}, deliveryId: 'delivery-1' }), error => {
+    assert.equal(error.diagnostic.stage, 'tls');
+    assert.equal(error.diagnostic.code, 'REQUEST_TIMEOUT');
+    assert.equal(error.diagnostic.timeoutMs, 5);
+    return true;
+  });
+  assert.equal(destroyed, true);
 });

@@ -290,6 +290,7 @@ function createSendsService({ env = process.env, createPool, partnersService, we
       let draft = prepared.draft;
       for (const delivery of prepared.pending) {
         const attemptStarted = clock();
+        const attemptedAt = now().toISOString();
         let outcome, webhookDiagnostic, webhookStage = 'configuration';
         try {
           if (delivery.transport === 'webhook') {
@@ -312,11 +313,11 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         if (delivery.transport === 'webhook') {
           let target;
           try { target = new URL(delivery.channel); } catch { /* Invalid URLs are also saved as failed diagnostic attempts. */ }
-          const diagnostic = sanitizeWebhookDiagnostic({ elapsedMs: Math.max(0, clock() - attemptStarted), ...webhookDiagnostic,
+          const diagnostic = sanitizeWebhookDiagnostic({ ...webhookDiagnostic, elapsedMs: Math.max(0, clock() - attemptStarted),
             hostname: target?.hostname.replace(/^\[|\]$/g, ''), port: target ? Number(target.port || 443) : undefined });
-          const attempt = { attemptedAt: delivery.attemptedAt, finishedAt: now().toISOString(), status: outcome.status,
+          const attempt = { attemptedAt, finishedAt: now().toISOString(), status: outcome.status,
             error: outcome.error || null, diagnostic };
-          outcome = { ...outcome, diagnostic, attempts: [...delivery.attempts, attempt].slice(-20) };
+          outcome = { ...outcome, attemptedAt, diagnostic, attempts: [...delivery.attempts, attempt].slice(-20) };
           // Log only explicit diagnostic fields: never headers, payloads, URLs,
           // arbitrary exception messages, response bodies, or stack traces.
           try {
