@@ -106,11 +106,11 @@ function requireIdle(draft) {
 function webhookPayload(draft, partner, deliveryId, message, sentAt) {
   const timestamp = draft.game.begin_at?.replace(' ', 'T');
   const start = timestamp ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp) ? timestamp : `${timestamp}Z`) : null;
-  return { event: 'bet.sent', version: 1, deliveryId, betId: draft.betId, partnerId: partner.id, partnerName: partner.name, sentAt,
+  return { event: 'bet.sent', version: 1, deliveryId, BETID: draft.betId, partnerId: partner.id, partnerName: partner.name, sentAt,
     match: draft.manualText ? null : `${draft.game.team_a} vs ${draft.game.team_b}`,
     gameDate: start ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(start) : null,
     sport: draft.game.sport, league: draft.game.league || '', instructions: draft.manualText || message,
-    markets: draft.markets.map(({ id, label, line, playTo }) => ({ id, label, line, playTo })), notes: draft.notes, text: message };
+    markets: draft.markets.map(({ id, label, line, playTo }) => ({ id, label, line, playTo })), notes: draft.notes };
 }
 function createSendsService({ env = process.env, createPool, partnersService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
   let pool;
@@ -289,7 +289,8 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         let outcome;
         try {
           if (delivery.transport === 'webhook') {
-            await webhookDelivery.send({ url: delivery.channel, deliveryId: delivery.key, payload: delivery.payload });
+            const secret = await partnersService?.getWebhookSecret?.(delivery.partnerId, delivery.channel);
+            await webhookDelivery.send({ url: delivery.channel, deliveryId: delivery.key, payload: delivery.payload, ...(secret ? { secret } : {}) });
             outcome = { status: 'sent', sentAt: now().toISOString(), error: null };
           } else {
             const result = await telegram.sendMessage({ chatId: delivery.channel, text: prepared.message });

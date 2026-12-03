@@ -65,6 +65,7 @@ export function usePartners(enabled = true) {
     const { partner } = await request(existing?.revision ? `/${encodeURIComponent(existing.id)}` : '', existing?.revision ? 'PATCH' : 'POST', input);
     const publicPartner = { ...partner };
     delete publicPartner.webhookToken;
+    delete publicPartner.webhookSecret;
     if (mounted.current) setPartners(current => [...current.filter(item => item.id !== partner.id), { ...publicPartner, legacyIds: current.find(item => item.id === partner.id)?.legacyIds }].sort((a, b) => a.name.localeCompare(b.name)));
     return partner;
   };

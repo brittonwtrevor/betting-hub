@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createPartnersService } = require('./partners.cjs');
 const copy = value => structuredClone(value);
-function fixture() {
+function fixture(options = {}) {
   let rows = {}, aliases = {}, payments = {}, fail = false;
   const db = {
     async query(sql) {
@@ -27,12 +27,12 @@ function fixture() {
         return [{ affectedRows: 1 }];
       }
       if (sql.startsWith('INSERT')) {
-        const [id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash] = p;
+        const [id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash, webhook_secret_encrypted] = p;
         if (rows[id] || Object.values(rows).some(row => row.name_key === name_key)) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
-        rows[id] = { id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash, revision: 1 };
+        rows[id] = { id, name, name_key, telegram_channel, split_bps, created_at, updated_at, webhook_settings, webhook_token_hash, webhook_secret_encrypted, revision: 1 };
       } else if (sql.startsWith('UPDATE')) {
-        const [name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, id] = p;
-        Object.assign(rows[id], { name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, revision: rows[id].revision + 1 });
+        const [name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, webhook_secret_encrypted, id] = p;
+        Object.assign(rows[id], { name, name_key, telegram_channel, split_bps, updated_at, webhook_settings, webhook_token_hash, webhook_secret_encrypted, revision: rows[id].revision + 1 });
       } else throw new Error(`Unexpected SQL: ${sql}`);
       return [{ affectedRows: 1 }];
     },
@@ -42,9 +42,9 @@ function fixture() {
         async rollback() { ({ rows, aliases } = snapshot); }, release() {} };
     }, async end() {},
   };
-  const service = () => createPartnersService({ createPool: () => db, env: { LOL_DO_DB_HOST: 'test', LOL_DO_DB_USER: 'test', LOL_DO_DB_PASSWORD: 'test', LOL_DO_DB_NAME: 'test' },
+  const service = () => createPartnersService({ createPool: () => db, env: { LOL_DO_DB_HOST: 'test', LOL_DO_DB_USER: 'test', LOL_DO_DB_PASSWORD: 'test', LOL_DO_DB_NAME: 'test', ...options.env },
     now: () => new Date('2026-11-04T21:00:00.000Z'), makeId: () => 'new-id' });
-  return { service: service(), restart: service, fail: (value = true) => { fail = value; } };
+  return { service: service(), restart: service, get rows() { return rows; }, fail: (value = true) => { fail = value; } };
 }
 
 test('partners and channel edits survive service restart with stable IDs and revision protection', async () => {
@@ -92,6 +92,37 @@ test('webhook settings reject unsafe URLs and require a destination before accep
   const enabled = await f.service.update(partner.id, { ...partner, webhook: { ...webhook, url: '', enabled: false, incomingEnabled: true } });
   assert.match(enabled.webhookToken, /^[a-f0-9]{64}$/);
   await assert.rejects(f.service.update(partner.id, { ...enabled, telegramChannel: '' }), { status: 400 });
+});
+
+test('outgoing secrets survive restarts encrypted, stay out of partner responses, and can be replaced or removed', async () => {
+  const f = fixture({ env: { TELEGRAM_CREDENTIALS_KEY: 'a'.repeat(64) } });
+  const webhook = { enabled: true, url: 'https://partner.example/bets', incomingEnabled: false, confirmationChannel: '' };
+  const initial = await f.service.add({ id: 'sam', name: 'Sam', telegramChannel: '@sam_channel', webhook, webhookSecret: 'test-only-original-secret' });
+  assert.equal(initial.webhookSecretConfigured, true);
+  assert.equal(initial.webhookSecret, undefined);
+  assert.equal(initial.webhook_secret_encrypted, undefined);
+  assert.doesNotMatch(JSON.stringify(f.rows), /test-only-original-secret/);
+  assert.doesNotMatch(JSON.stringify(await f.restart().list()), /test-only-original-secret|webhook_secret_encrypted/);
+  assert.equal(await f.restart().getWebhookSecret('sam', webhook.url), 'test-only-original-secret');
+  await assert.rejects(f.service.getWebhookSecret('sam', 'https://other.example/bets'), { status: 409 });
+  const edited = await f.service.update('sam', { ...initial, splitPercent: 50 });
+  assert.equal(await f.service.getWebhookSecret('sam', webhook.url), 'test-only-original-secret');
+  const blank = await f.service.update('sam', { ...edited, webhookSecret: '' });
+  assert.equal(await f.service.getWebhookSecret('sam', webhook.url), 'test-only-original-secret');
+  const replaced = await f.service.update('sam', { ...blank, webhookSecret: 'test-only-replacement-secret' });
+  assert.equal(await f.restart().getWebhookSecret('sam', webhook.url), 'test-only-replacement-secret');
+  const removed = await f.service.update('sam', { ...replaced, clearWebhookSecret: true });
+  assert.equal(removed.webhookSecretConfigured, false);
+  assert.equal(await f.restart().getWebhookSecret('sam', webhook.url), '');
+  for (const webhookSecret of ['test\r\nInjected: header', null, 'x'.repeat(1025)]) await assert.rejects(f.service.update('sam', { ...removed, webhookSecret }), { status: 400 });
+});
+
+test('adding an outgoing secret without the encryption key fails without changing partner settings', async () => {
+  const f = fixture();
+  const initial = await f.service.add({ id: 'sam', name: 'Sam' });
+  await assert.rejects(f.service.update('sam', { ...initial, webhookSecret: 'test-only-secret' }), { status: 503 });
+  assert.equal((await f.service.list())[0].revision, initial.revision);
+  assert.equal((await f.service.list())[0].webhookSecretConfigured, false);
 });
 
 test('partner splits persist with decimal precision and retain archived partner IDs', async () => {

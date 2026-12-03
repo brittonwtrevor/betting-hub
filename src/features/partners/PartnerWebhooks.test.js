@@ -60,3 +60,35 @@ test('replacing the access key uses the current saved settings and displays the 
   expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ revision: 3, rotateWebhookToken: true, webhook: saved.webhook }), saved);
   expect(await screen.findByLabelText('Webhook access key')).toHaveValue('replacement-key');
 });
+
+test('saves an outgoing secret in a masked field and clears the editor after saving', async () => {
+  const user = userEvent.setup();
+  const onSave = jest.fn(async input => ({ ...partner, webhook: input.webhook, revision: 2, webhookSecretConfigured: true }));
+  render(<PartnerWebhooks partner={partner} onSave={onSave} />);
+  await user.click(screen.getByRole('button', { name: 'Edit webhooks' }));
+  const secret = screen.getByLabelText('Outgoing webhook secret (optional)');
+  expect(secret).toHaveAttribute('type', 'password');
+  await user.type(secret, 'test-only-outgoing-secret');
+  await user.click(screen.getByRole('button', { name: 'Save webhooks' }));
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ webhookSecret: 'test-only-outgoing-secret', revision: 1 }), partner);
+  await user.click(screen.getByRole('button', { name: 'Edit webhooks' }));
+  expect(screen.getByLabelText('Outgoing webhook secret (optional)')).toHaveValue('');
+});
+
+test('blank keeps a saved outgoing secret while explicit removal sends a separate flag', async () => {
+  const user = userEvent.setup();
+  const saved = { ...partner, webhookSecretConfigured: true };
+  const onSave = jest.fn(async () => saved);
+  render(<PartnerWebhooks partner={saved} onSave={onSave} />);
+  await user.click(screen.getByRole('button', { name: 'Edit webhooks' }));
+  expect(screen.getByLabelText('Outgoing webhook secret (optional)')).toHaveValue('');
+  await user.click(screen.getByRole('button', { name: 'Save webhooks' }));
+  expect(onSave.mock.calls[0][0]).not.toHaveProperty('webhookSecret');
+  expect(onSave.mock.calls[0][0]).not.toHaveProperty('clearWebhookSecret');
+  await user.click(screen.getByRole('button', { name: 'Edit webhooks' }));
+  await user.click(screen.getByRole('checkbox', { name: 'Remove saved outgoing webhook secret' }));
+  expect(screen.getByLabelText('Outgoing webhook secret (optional)')).toBeDisabled();
+  await user.click(screen.getByRole('button', { name: 'Save webhooks' }));
+  expect(onSave.mock.calls[1][0].clearWebhookSecret).toBe(true);
+  expect(onSave.mock.calls[1][0]).not.toHaveProperty('webhookSecret');
+});

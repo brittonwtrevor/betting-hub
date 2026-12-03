@@ -13,7 +13,7 @@ function fixture(overrides = {}) {
       return { id, name: 'Sam' };
     } }, confirmsService: { async submitWebhook(partner, body) { calls.push({ partner, body }); return { sourceId: 'saved', duplicate: false, status: 'pending' }; } }, ...overrides });
   return { calls, async request(url = endpoint, options = {}) {
-    const req = Readable.from([options.raw ?? JSON.stringify(options.body || { submissionId: 'fill-1', betId: 'ABC123', text: 'ML $100 -110' })]);
+    const req = Readable.from([options.raw ?? JSON.stringify(options.body || { submissionId: 'fill-1', betId: 'ABC123', text: 'ML $100 -110', partnerName: 'Sam' })]);
     Object.assign(req, { url, method: options.method || 'POST', socket: {}, headers: { authorization: `Bearer ${token}`, 'x-forwarded-proto': 'https', 'content-type': 'application/json', ...options.headers } });
     const result = {};
     await handler(req, { writeHead(status, headers) { result.status = status; result.headers = headers; }, end(body) { result.body = body?.toString() || ''; } });
@@ -24,6 +24,7 @@ test('only the incoming endpoint accepts partner-scoped bearer authentication ov
   const f = fixture();
   assert.equal((await f.request()).status, 202);
   assert.equal(f.calls[0].partner.id, 'sam');
+  assert.equal(f.calls[0].body.partnerName, 'Sam');
   for (const authorization of ['', 'Bearer wrong', `Basic ${Buffer.from('user:password').toString('base64')}`, `Bearer ${'b'.repeat(64)}`]) assert.equal((await f.request(endpoint, { headers: { authorization } })).status, 401);
   assert.equal((await f.request('/api/webhooks/partners/other/confirms')).status, 401);
   assert.equal((await f.request('/api/partners', { method: 'GET' })).status, 401);

@@ -189,14 +189,22 @@ test('a send uses saved partner webhooks, isolates failures, and retries the sam
   const partner = { id: 'sam', name: 'Sam', telegramChannel: '-100123', webhook: { enabled: true, url: 'https://partner.example/bets' } };
   const webhookCalls = [], telegramCalls = [];
   let failWebhook = true;
-  const { service, draft } = await readySend(['a:ml'], { partnersService: { async list() { return [partner]; } },
+  const { service, draft } = await readySend(['a:ml'], { partnersService: { async list() { return [partner]; }, async getWebhookSecret(id, url) {
+    assert.equal(id, partner.id); assert.equal(url, partner.webhook.url); return 'test-only-outgoing-secret';
+  } },
     webhookDelivery: { async send(input) { webhookCalls.push(input); if (failWebhook) throw new Error('private-host password=secret'); } } });
   const telegram = { async sendMessage(input) { telegramCalls.push(input); return { message: { messageId: 1 } }; } };
   draft.recipients[0].webhook = { enabled: true, url: 'https://attacker.example' };
   const first = await service.send(draft.id, draft, telegram);
   assert.deepEqual(first.deliveries.map(item => item.status), ['sent', 'failed']);
   assert.equal(webhookCalls[0].url, partner.webhook.url);
-  assert.equal(webhookCalls[0].payload.betId, draft.betId);
+  assert.equal(webhookCalls[0].secret, 'test-only-outgoing-secret');
+  assert.doesNotMatch(JSON.stringify(first), /test-only-outgoing-secret/);
+  assert.doesNotMatch(JSON.stringify(await service.list()), /test-only-outgoing-secret/);
+  assert.equal(webhookCalls[0].payload.BETID, draft.betId);
+  assert.equal(Object.hasOwn(webhookCalls[0].payload, 'betId'), false);
+  assert.equal(Object.hasOwn(webhookCalls[0].payload, 'text'), false);
+  assert.equal(webhookCalls[0].payload.instructions, telegramCalls[0].text);
   assert.equal(webhookCalls[0].payload.gameDate, '2026-11-05');
   assert.equal(webhookCalls[0].payload.markets[0].fair, undefined);
   assert.doesNotMatch(first.deliveries[1].error, /secret|private-host/);
@@ -208,6 +216,24 @@ test('a send uses saved partner webhooks, isolates failures, and retries the sam
   assert.deepEqual(second.deliveries.map(item => item.status), ['sent', 'sent']);
   await service.send(second.id, second, telegram);
   assert.equal(webhookCalls.length, 2);
+});
+
+test('retrying a failed webhook uses the latest saved secret while keeping its delivery ID and payload', async () => {
+  const partner = { id: 'sam', name: 'Sam', telegramChannel: '-100123', webhook: { enabled: true, url: 'https://partner.example/bets' } };
+  let secret = 'test-only-original', telegramCalls = 0;
+  const calls = [];
+  const { service, draft } = await readySend(['a:ml'], { partnersService: { async list() { return [partner]; }, async getWebhookSecret() { return secret; } },
+    webhookDelivery: { async send(input) { calls.push(input); if (calls.length === 1) throw Object.assign(new Error('Unauthorized'), { webhookSafe: true }); } } });
+  const telegram = { async sendMessage() { telegramCalls++; return { message: { messageId: 1 } }; } };
+  const first = await service.send(draft.id, draft, telegram);
+  secret = 'test-only-replacement';
+  const second = await service.send(first.id, first, telegram);
+  assert.equal(calls[0].secret, 'test-only-original');
+  assert.equal(calls[1].secret, 'test-only-replacement');
+  assert.equal(calls[0].deliveryId, calls[1].deliveryId);
+  assert.deepEqual(calls[0].payload, calls[1].payload);
+  assert.equal(telegramCalls, 1);
+  assert.doesNotMatch(JSON.stringify(second), /test-only-original|test-only-replacement/);
 });
 
 test('successful webhook delivery continues after Telegram rejection and disabled partners receive no webhook', async () => {

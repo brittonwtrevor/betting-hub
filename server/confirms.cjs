@@ -221,10 +221,11 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
           typeof input.text !== 'string' || !input.text.trim() || input.text.length > 16000) {
         throw fail('Provide submissionId (1–100 letters, numbers, _, ., :, or -), betId, and text (up to 16,000 characters).');
       }
-      if (input.bettorName !== undefined && (typeof input.bettorName !== 'string' || !input.bettorName.trim() || input.bettorName.length > 200)) throw fail('bettorName must contain 1–200 characters.');
+      if (typeof input.partnerName !== 'string' || !input.partnerName.trim() || input.partnerName.length > 200) throw fail('Provide partnerName exactly as saved on the Partners page (1–200 characters).');
+      if (input.partnerName.trim() !== partner.name) throw fail('partnerName must match the partner assigned to this webhook key.', 403);
       if (input.placedAt !== undefined && (typeof input.placedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(input.placedAt) || !iso(input.placedAt))) throw fail('placedAt must be an ISO timestamp with a timezone.');
       const submission = { submissionId: input.submissionId, betId: input.betId.toUpperCase(), text: input.text.trim(),
-        bettorName: input.bettorName?.trim() || '', placedAt: input.placedAt ? iso(input.placedAt) : null };
+        partnerName: partner.name, placedAt: input.placedAt ? iso(input.placedAt) : null };
       const id = createHash('sha256').update(JSON.stringify(['webhook', partner.id, submission.submissionId])).digest('hex');
       const requestHash = createHash('sha256').update(JSON.stringify(submission)).digest('hex');
       const receipt = row => {
@@ -247,7 +248,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
       // Preserve the archived send while resolving a legacy partner alias once.
       const context = { ...send.context, recipients: send.context.recipients.map(item => item === recipient ? { ...item, id: partner.id, name: partner.name } : item) };
       const message = { source: 'webhook', submissionId: submission.submissionId, partnerId: partner.id,
-        chat: partner.name, from: submission.bettorName || partner.name, senderName: submission.bettorName || partner.name,
+        chat: partner.name, from: partner.name, senderName: partner.name,
         date: submission.placedAt || at, receivedAt: at, text: submission.text,
         betIds: [submission.betId], contexts: [{ ...send, context }] };
       const payload = { message, partner: { id: partner.id, name: partner.name }, issues: [], requestHash,

@@ -93,14 +93,18 @@ In **Partner Accounting**, select a saved partner and open **Edit webhooks**. Ou
 
 For outgoing delivery, enable **Also send bets to this partner’s webhook** and save their public HTTPS URL. Clicking the existing Send button delivers to each selected partner’s Telegram channel and enabled webhook. Each destination has its own persisted result. Sending again skips successful deliveries and retries failed webhook deliveries with the original payload and `Idempotency-Key`; the receiving system must deduplicate that key. Telegram’s existing uncertain-delivery protection remains in effect. Redirects and private/local network targets are rejected, and the validated public DNS address is pinned for the request. Webhook requests time out after 10 seconds. These are manual retries through Send; no recurring webhook sender is added.
 
-Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: bet.sent`, and `Idempotency-Key: DELIVERY_ID`. The payload has this shape:
+To authenticate outgoing sends, enter the partner’s actual secret value in **Outgoing webhook secret (optional)**. For example, for Yale, enter the value of `TREVOR_WEBHOOK_SECRET`; the app sends it as `X-Webhook-Secret: <saved-value>`. The field accepts the value, not a shell variable reference. Partners without a secret receive no `X-Webhook-Secret` header. Leave the field blank to retain an existing secret, enter a new value to replace it, or check **Remove saved outgoing webhook secret** to remove it.
+
+Outgoing secrets are encrypted with AES-256-GCM using the existing `TELEGRAM_CREDENTIALS_KEY`, bound to the partner ID, and stored in `hub_partners.webhook_secret_encrypted`. Keep that runtime encryption key stable. Partner responses expose only `webhookSecretConfigured`; secrets are never returned to the browser after saving or written into bet payloads, send history, or AI context. Failed webhook retries use the latest saved secret while preserving their original delivery ID and payload. The server verifies that the partner’s enabled destination still matches the delivery before loading its secret.
+
+Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: bet.sent`, `Idempotency-Key: DELIVERY_ID`, and optionally `X-Webhook-Secret: PARTNER_SECRET`. The payload has this shape:
 
 ```json
 {
   "event": "bet.sent",
   "version": 1,
   "deliveryId": "stable-delivery-id",
-  "betId": "HAN187",
+  "BETID": "HAN187",
   "partnerId": "saved-partner-id",
   "partnerName": "Partner name",
   "sentAt": "2026-12-02T17:00:00.000Z",
@@ -110,12 +114,11 @@ Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: be
   "league": "NCAA",
   "instructions": "The bet instructions",
   "markets": [{ "id": "a:ml", "label": "Team A ML", "line": "", "playTo": "-110" }],
-  "notes": "",
-  "text": "The same complete message sent to Telegram"
+  "notes": ""
 }
 ```
 
-`gameDate` is the game’s Eastern calendar date. Manual sends have null `match` and `gameDate`, an empty `markets` array, and their free-text instructions. Model fair prices and webhook access keys are excluded from outgoing payloads.
+`BETID` contains only the six-character Sends BetID, such as `HAN187`. The bet message appears in `instructions`; outgoing payloads do not include duplicate `text` or `betId` fields. This format applies to newly created delivery payloads; retries preserve their original saved payload. `gameDate` is the game’s Eastern calendar date. Manual sends have null `match` and `gameDate`, an empty `markets` array, and their free-text instructions. Model fair prices and webhook access keys are excluded from outgoing payloads.
 
 For incoming submissions, enable **Allow incoming bet confirmations** and choose the **Confirmation Telegram channel** (blank uses the partner’s Telegram channel). Saving generates a private access key, displayed once. The server stores only its SHA-256 hash. **Replace webhook access key** immediately revokes the old key; disabling incoming confirmations also blocks it. The partner’s endpoint is displayed in the same panel:
 
@@ -130,18 +133,18 @@ Content-Type: application/json
   "submissionId": "external-fill-123",
   "betId": "HAN187",
   "text": "HAN187 Team A ML $500 -110",
-  "bettorName": "Optional bettor name",
+  "partnerName": "Partner name",
   "placedAt": "2026-12-02T17:00:00Z"
 }
 ```
 
-`submissionId`, `betId`, and `text` are required; `bettorName` and `placedAt` are optional. Use a unique submission ID for each fill and reuse it only for retries. The BetID must belong to a retained Sends card selecting that authenticated partner. Partner attribution comes from the key and archived send, never from supplied text or AI output. This first version accepts text submissions; images continue through the Telegram intake.
+`submissionId`, `betId`, `text`, and `partnerName` are required; `placedAt` is optional. `partnerName` replaces the incoming `bettorName` field and must exactly match the partner’s name on the Partners page for the supplied webhook key (surrounding whitespace is ignored; case must match). A different partner name returns **403** before anything is queued. Saved attribution and sender display use the partner’s canonical saved name. Use a unique submission ID for each fill and reuse it only for retries. The BetID must belong to a retained Sends card selecting that authenticated partner. Partner attribution comes from the key and archived send, never from supplied text or AI output. This first version accepts text submissions; images continue through the Telegram intake.
 
 A new submission returns HTTP **202** with `{ "sourceId": "...", "submissionId": "...", "status": "pending", "duplicate": false }`. This means durably queued, not yet AI confirmed. An identical retry returns **200** and the current parsing status; reuse with different details returns **409**. Requests are capped at 32 KB and 60 per minute per partner per server instance. Only this endpoint accepts partner bearer authentication; dashboard APIs retain their existing login requirements.
 
 Webhook submissions enter the existing confirmation source queue and AI worker. Parsed bets appear in Confirms, reports, and accounting with the same validation and review behavior as Telegram replies. Raw text and the external submission ID are preserved; the UI labels their source **Webhook**. Saved AI fills queue the usual logged receipt to the configured Telegram channel, with subsequent grade/delete receipts using that saved destination. AI errors and empty extractions do not send a success receipt. Existing model and Telegram configuration are reused. Telegram receiving failures do not prevent processing queued webhook submissions.
 
-Startup adds `webhook_settings` and `webhook_token_hash` to `hub_partners`, allows null Telegram source identifiers for webhook jobs, and widens notification chat IDs to support public channel usernames. These migrations require ALTER permission and preserve existing records.
+Startup adds `webhook_settings`, `webhook_token_hash`, and `webhook_secret_encrypted` to `hub_partners`, allows null Telegram source identifiers for webhook jobs, and widens notification chat IDs to support public channel usernames. These migrations require ALTER permission and preserve existing records.
 
 ## Telegram bot connection
 

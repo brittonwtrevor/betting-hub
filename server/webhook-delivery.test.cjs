@@ -26,12 +26,31 @@ test('resolves and pins public DNS, posts JSON with the delivery ID, and rejects
   const input = { url: 'https://partner.example/bets', deliveryId: 'delivery-1', payload: { betId: 'ABC123' } };
   await service.send(input);
   assert.equal(calls[0].options.headers['Idempotency-Key'], input.deliveryId);
+  assert.equal(Object.hasOwn(calls[0].options.headers, 'X-Webhook-Secret'), false);
   assert.deepEqual(JSON.parse(calls[0].body), input.payload);
   calls[0].options.lookup('partner.example', {}, (error, address) => { assert.equal(error, null); assert.equal(address, '8.8.8.8'); });
   calls[0].options.lookup('partner.example', { all: true }, (error, addresses) => { assert.equal(error, null); assert.equal(addresses[0].address, '8.8.8.8'); });
   status = 302;
   await assert.rejects(service.send(input), { message: 'Webhook returned HTTP 302.' });
   assert.equal(calls.length, 2);
+});
+
+test('optional outgoing authentication is included only in the requested header and never the JSON body', async () => {
+  const calls = [];
+  const service = createWebhookDelivery({ lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+    request(url, options, callback) {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = body => { calls.push({ options, body }); callback({ statusCode: 200, destroy() {} }); };
+      return req;
+    } });
+  const input = { url: 'https://partner.example/bets', deliveryId: 'delivery-1', payload: { BETID: 'ABC123' }, secret: 'test-only-outgoing-secret' };
+  await service.send(input);
+  assert.equal(calls[0].options.headers['X-Webhook-Secret'], input.secret);
+  assert.deepEqual(JSON.parse(calls[0].body), input.payload);
+  assert.doesNotMatch(calls[0].body, /test-only-outgoing-secret/);
+  await assert.rejects(service.send({ ...input, secret: 'test\r\nInjected: header' }), { webhookSafe: true });
+  assert.equal(calls.length, 1);
 });
 
 test('mixed public/private DNS and raw network errors never send to private hosts or expose secrets', async () => {

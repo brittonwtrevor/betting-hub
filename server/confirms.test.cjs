@@ -116,7 +116,7 @@ test('webhook submissions share AI parsing, reports, raw text, and the configure
     sendsService: { async findByBetIds(ids) { return ids[0] === 'HAN187' ? [{ betId: 'HAN187', context }] : []; } } });
   f.setMessages([]);
   const partner = { id: 'trevor', name: 'Trevor', telegramChannel: '-5550868176', webhook: { confirmationChannel: '@confirmation_channel' } };
-  const input = { submissionId: 'external-fill-1', betId: 'han187', text: 'HAN187 $1 -110 ML', bettorName: 'External bettor', placedAt: '2026-11-04T18:17:00Z', partnerId: 'attacker' };
+  const input = { submissionId: 'external-fill-1', betId: 'han187', text: 'HAN187 $1 -110 ML', partnerName: ' Trevor ', placedAt: '2026-11-04T18:17:00Z', partnerId: 'attacker' };
   const submitted = await f.service.submitWebhook(partner, input);
   assert.equal(submitted.duplicate, false);
   assert.equal(submitted.status, 'pending');
@@ -127,7 +127,9 @@ test('webhook submissions share AI parsing, reports, raw text, and the configure
   assert.equal(sources.length, 1);
   assert.equal(sources[0].status, 'parsed');
   assert.equal(sources[0].bets[0].partnerId, 'trevor');
-  assert.equal(sources[0].bets[0].bettorName, 'External bettor');
+  assert.equal(sources[0].bets[0].partnerName, 'Trevor');
+  assert.equal(sources[0].bets[0].bettorName, 'Trevor');
+  assert.equal(sources[0].message.from, 'Trevor');
   assert.equal(sources[0].bets[0].telegramMessageId, null);
   assert.equal(sources[0].bets[0].source, 'webhook');
   assert.equal(sources[0].bets[0].rawResponse, input.text);
@@ -146,10 +148,13 @@ test('incoming webhook rejects other partner contexts and invalid submissions be
   const f = fixture({ telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
     sendsService: { async findByBetIds() { return [{ betId: 'HAN187', context }]; } } });
   f.setMessages([]);
-  const input = { submissionId: 'fill-1', betId: 'HAN187', text: '$1 -110 ML' };
+  const input = { submissionId: 'fill-1', betId: 'HAN187', text: '$1 -110 ML', partnerName: 'Other' };
   const partner = { id: 'outsider', name: 'Other', telegramChannel: '@other_channel' };
   await assert.rejects(f.service.submitWebhook(partner, input), { status: 403 });
-  for (const edit of [{ submissionId: '../bad' }, { betId: 'bad' }, { text: '' }, { placedAt: 'yesterday' }, { bettorName: '' }]) await assert.rejects(f.service.submitWebhook(partner, { ...input, ...edit }), { status: 400 });
+  for (const edit of [{ submissionId: '../bad' }, { betId: 'bad' }, { text: '' }, { placedAt: 'yesterday' },
+    { partnerName: '' }, { partnerName: undefined }, { partnerName: null }, { partnerName: 'X'.repeat(201) }]) await assert.rejects(f.service.submitWebhook(partner, { ...input, ...edit }), { status: 400 });
+  await assert.rejects(f.service.submitWebhook(partner, { ...input, partnerName: 'Trevor' }), { status: 403, message: 'partnerName must match the partner assigned to this webhook key.' });
+  await assert.rejects(f.service.submitWebhook(partner, { ...input, partnerName: undefined, bettorName: 'Other' }), { status: 400 });
   assert.equal(Object.keys(f.data.sources).length, 0);
   assert.equal(f.parseCalls, 0);
 });
@@ -158,7 +163,7 @@ test('simultaneous webhook retries create one durable source and processing cont
   const f = fixture({ receiverFailure: true, telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
     sendsService: { async findByBetIds() { return [{ betId: 'HAN187', context }]; } } });
   const partner = { id: 'trevor', name: 'Trevor', telegramChannel: '-5550868176' };
-  const input = { submissionId: 'concurrent-fill', betId: 'HAN187', text: 'HAN187 $1 -110 ML' };
+  const input = { submissionId: 'concurrent-fill', betId: 'HAN187', text: 'HAN187 $1 -110 ML', partnerName: 'Trevor' };
   const results = await Promise.all([f.service.submitWebhook(partner, input), f.service.submitWebhook(partner, input)]);
   assert.equal(results.filter(item => !item.duplicate).length, 1);
   assert.equal(new Set(results.map(item => item.sourceId)).size, 1);

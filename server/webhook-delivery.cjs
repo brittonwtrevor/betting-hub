@@ -1,6 +1,7 @@
 const https = require('node:https');
 const dns = require('node:dns/promises');
 const { BlockList, isIP } = require('node:net');
+const { validateWebhookSecret } = require('./webhook-secret.cjs');
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status, webhookSafe: true });
 const blocked = new BlockList();
@@ -30,7 +31,8 @@ function webhookUrl(value) {
 
 function createWebhookDelivery({ lookup = dns.lookup, request = https.request } = {}) {
   return {
-    async send({ url, deliveryId, payload }) {
+    async send({ url, deliveryId, payload, secret }) {
+      if (secret !== undefined && secret !== '') validateWebhookSecret(secret);
       const target = new URL(webhookUrl(url));
       const hostname = target.hostname.replace(/^\[|\]$/g, '');
       let addresses, lookupTimer;
@@ -59,7 +61,8 @@ function createWebhookDelivery({ lookup = dns.lookup, request = https.request } 
         try {
           req = request(target, { method: 'POST', agent: false,
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
-              'X-Betting-Hub-Event': 'bet.sent', 'Idempotency-Key': deliveryId },
+              'X-Betting-Hub-Event': 'bet.sent', 'Idempotency-Key': deliveryId,
+              ...(secret ? { 'X-Webhook-Secret': secret } : {}) },
             lookup(_host, options, callback) { callback(null, options.all ? [address] : address.address, address.family); },
           }, response => {
             // Redirects are failures; never forward a bet to an unvalidated URL.
