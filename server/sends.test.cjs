@@ -202,6 +202,8 @@ test('a send uses saved partner webhooks, isolates failures, and retries the sam
   assert.doesNotMatch(JSON.stringify(first), /test-only-outgoing-secret/);
   assert.doesNotMatch(JSON.stringify(await service.list()), /test-only-outgoing-secret/);
   assert.equal(webhookCalls[0].payload.BETID, draft.betId);
+  assert.equal(webhookCalls[0].payload.partnerName, partner.name);
+  assert.equal(Object.hasOwn(webhookCalls[0].payload, 'partnerId'), false);
   assert.equal(Object.hasOwn(webhookCalls[0].payload, 'betId'), false);
   assert.equal(Object.hasOwn(webhookCalls[0].payload, 'text'), false);
   assert.equal(webhookCalls[0].payload.instructions, telegramCalls[0].text);

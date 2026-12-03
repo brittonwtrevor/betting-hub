@@ -105,7 +105,6 @@ Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: be
   "version": 1,
   "deliveryId": "stable-delivery-id",
   "BETID": "HAN187",
-  "partnerId": "saved-partner-id",
   "partnerName": "Partner name",
   "sentAt": "2026-12-02T17:00:00.000Z",
   "match": "Team A vs Team B",
@@ -118,7 +117,7 @@ Outgoing requests use `Content-Type: application/json`, `X-Betting-Hub-Event: be
 }
 ```
 
-`BETID` contains only the six-character Sends BetID, such as `HAN187`. The bet message appears in `instructions`; outgoing payloads do not include duplicate `text` or `betId` fields. This format applies to newly created delivery payloads; retries preserve their original saved payload. `gameDate` is the game’s Eastern calendar date. Manual sends have null `match` and `gameDate`, an empty `markets` array, and their free-text instructions. Model fair prices and webhook access keys are excluded from outgoing payloads.
+`BETID` contains only the six-character Sends BetID, such as `HAN187`. The partner is identified by `partnerName` only; outgoing payloads omit `partnerId`. The bet message appears in `instructions`; outgoing payloads do not include duplicate `text` or `betId` fields. This format applies to newly created delivery payloads; retries preserve their original saved payload. `gameDate` is the game’s Eastern calendar date. Manual sends have null `match` and `gameDate`, an empty `markets` array, and their free-text instructions. Model fair prices and webhook access keys are excluded from outgoing payloads.
 
 For incoming submissions, enable **Allow incoming bet confirmations** and choose the **Confirmation Telegram channel** (blank uses the partner’s Telegram channel). Saving generates a private access key, displayed once. The server stores only its SHA-256 hash. **Replace webhook access key** immediately revokes the old key; disabling incoming confirmations also blocks it. The partner’s endpoint is displayed in the same panel:
 

@@ -3,6 +3,7 @@ const { mysqlOptions } = require('./lol.cjs');
 const { allMarkets, gameDescription } = require('../src/features/bets/markets');
 const { chatId } = require('./telegram.cjs');
 const { createWebhookDelivery } = require('./webhook-delivery.cjs');
+const { sanitizeWebhookDiagnostic } = require('./webhook-diagnostics.cjs');
 const invalid = message => Object.assign(new Error(message), { status: 400 });
 function text(value, max = 200, required = false) {
   if (value == null && !required) return '';
@@ -106,13 +107,14 @@ function requireIdle(draft) {
 function webhookPayload(draft, partner, deliveryId, message, sentAt) {
   const timestamp = draft.game.begin_at?.replace(' ', 'T');
   const start = timestamp ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp) ? timestamp : `${timestamp}Z`) : null;
-  return { event: 'bet.sent', version: 1, deliveryId, BETID: draft.betId, partnerId: partner.id, partnerName: partner.name, sentAt,
+  return { event: 'bet.sent', version: 1, deliveryId, BETID: draft.betId, partnerName: partner.name, sentAt,
     match: draft.manualText ? null : `${draft.game.team_a} vs ${draft.game.team_b}`,
     gameDate: start ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(start) : null,
     sport: draft.game.sport, league: draft.game.league || '', instructions: draft.manualText || message,
     markets: draft.markets.map(({ id, label, line, playTo }) => ({ id, label, line, playTo })), notes: draft.notes };
 }
-function createSendsService({ env = process.env, createPool, partnersService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
+function createSendsService({ env = process.env, createPool, partnersService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), clock = Date.now,
+  logger = console, makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
   let pool;
   let schema;
   async function database() {
@@ -276,7 +278,8 @@ function createSendsService({ env = process.env, createPool, partnersService, we
           const previous = deliveries.find(delivery => delivery.key === key);
           if (previous?.status === 'sent') continue;
           const payload = previous?.payload || webhookPayload(next, partner, key, message, now().toISOString());
-          const delivery = { key, transport: 'webhook', partnerId: partner.id, name: partner.name, channel, payload, status: 'sending', attemptedAt: now().toISOString() };
+          const delivery = { key, transport: 'webhook', partnerId: partner.id, name: partner.name, channel, payload,
+            attempts: Array.isArray(previous?.attempts) ? previous.attempts : [], status: 'sending', attemptedAt: now().toISOString() };
           if (previous) deliveries.splice(deliveries.indexOf(previous), 1, delivery); else deliveries.push(delivery);
           pending.push(delivery);
         }
@@ -286,20 +289,42 @@ function createSendsService({ env = process.env, createPool, partnersService, we
       });
       let draft = prepared.draft;
       for (const delivery of prepared.pending) {
-        let outcome;
+        const attemptStarted = clock();
+        let outcome, webhookDiagnostic, webhookStage = 'configuration';
         try {
           if (delivery.transport === 'webhook') {
             const secret = await partnersService?.getWebhookSecret?.(delivery.partnerId, delivery.channel);
-            await webhookDelivery.send({ url: delivery.channel, deliveryId: delivery.key, payload: delivery.payload, ...(secret ? { secret } : {}) });
+            webhookStage = 'request';
+            const result = await webhookDelivery.send({ url: delivery.channel, deliveryId: delivery.key, payload: delivery.payload, ...(secret ? { secret } : {}) });
+            webhookDiagnostic = result?.diagnostic || { stage: 'complete', code: 'OK' };
             outcome = { status: 'sent', sentAt: now().toISOString(), error: null };
           } else {
             const result = await telegram.sendMessage({ chatId: delivery.channel, text: prepared.message });
             outcome = { status: 'sent', sentAt: now().toISOString(), error: null, messageId: result.message.messageId, ...(result.message.chatId ? { chatId: String(result.message.chatId) } : {}) };
           }
         } catch (error) {
+          if (delivery.transport === 'webhook') webhookDiagnostic = error.diagnostic || {
+            stage: webhookStage, code: webhookStage === 'configuration' ? 'CONFIGURATION_ERROR' : 'INTERNAL_ERROR' };
           outcome = delivery.transport === 'webhook'
             ? { status: 'failed', error: error.webhookSafe ? error.message : 'Webhook delivery failed. Retry uses the same delivery ID.' }
             : { status: error.deliveryUncertain || !error.telegramSafe ? 'uncertain' : 'failed', error: error.telegramSafe ? error.message : 'Delivery could not be confirmed. Check the partner chat before sending again.' };
+        }
+        if (delivery.transport === 'webhook') {
+          let target;
+          try { target = new URL(delivery.channel); } catch { /* Invalid URLs are also saved as failed diagnostic attempts. */ }
+          const diagnostic = sanitizeWebhookDiagnostic({ elapsedMs: Math.max(0, clock() - attemptStarted), ...webhookDiagnostic,
+            hostname: target?.hostname.replace(/^\[|\]$/g, ''), port: target ? Number(target.port || 443) : undefined });
+          const attempt = { attemptedAt: delivery.attemptedAt, finishedAt: now().toISOString(), status: outcome.status,
+            error: outcome.error || null, diagnostic };
+          outcome = { ...outcome, diagnostic, attempts: [...delivery.attempts, attempt].slice(-20) };
+          // Log only explicit diagnostic fields: never headers, payloads, URLs,
+          // arbitrary exception messages, response bodies, or stack traces.
+          try {
+            const write = outcome.status === 'sent' ? logger.info || logger.log : logger.error;
+            if (typeof write === 'function') write.call(logger, JSON.stringify({ event: `webhook.delivery.${outcome.status}`,
+              draftId: id, betId: draft.betId, partnerId: delivery.partnerId, deliveryId: delivery.key,
+              attemptedAt: attempt.attemptedAt, finishedAt: attempt.finishedAt, ...diagnostic }));
+          } catch { /* Logging must not change whether a delivery result is saved. */ }
         }
         draft = await transaction(async connection => {
           const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
