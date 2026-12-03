@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createConfirmNotifications, notificationText, failureText } = require('./confirm-notifications.cjs');
 const bet = { betId: 'HAN187', game: 'Hanwha Life Esports vs Bilibili Gaming', team: 'Hanwha Life Esports', bet: 'Moneyline',
-  risk: 500, odds: -110, partnerName: 'Trevor', bettorName: 'Luke', betDate: '2026-11-03', gameAt: '2026-11-05T00:00:00.000Z', telegramBotId: '1', telegramChatId: '-5550868176', complete: true, grade: 'WIN', pl: 454.55 };
+  risk: 500, odds: -110, rawResponse: 'HAN187 HLE ML $500 -110', partnerName: 'Trevor', bettorName: 'Luke', betDate: '2026-11-03', gameAt: '2026-11-05T00:00:00.000Z', telegramBotId: '1', telegramChatId: '-5550868176', complete: true, grade: 'WIN', pl: 454.55 };
 
 function fixture() {
   const jobs = {}, sent = [];
@@ -110,10 +110,35 @@ test('webhook parsing failures use the configured confirmation destination', asy
   assert.equal(f.sent[0].expectedBotId, '7');
 });
 
-test('receipts use compact bet details and grade receipts include the BetID, Eastern game date, and match', () => {
-  assert.equal(notificationText('logged', { ...bet, partnerName: 'trevor_partner', risk: 100 }),
-    'Hanwha Life Esports Moneyline, risking $100.00 at -110, was logged 🎯');
-  for (const kind of ['logged', 'delete']) assert.doesNotMatch(notificationText(kind, bet), /\n|Bettor|Luke|Trevor|HAN187|Bilibili|2026-11-04/);
+test('logged receipts identify the bet, match, parsed terms, and original partner text', () => {
+  const rawResponse = 'HAN187 HLE ML\n$100 at +188';
+  assert.equal(notificationText('logged', { ...bet, risk: 100, odds: 188, rawResponse }),
+    'BetID: HAN187\nMatch: Hanwha Life Esports vs Bilibili Gaming\nBet: Hanwha Life Esports Moneyline\nRisk: $100.00\nOdds: +188\n\nPartner text:\nHAN187 HLE ML\n$100 at +188\n\nBet was logged 🎯');
+  assert.doesNotMatch(notificationText('logged', bet), /Bettor|Luke|Trevor/);
+  assert.equal(notificationText('logged', { ...bet, betId: 'LAV745', game: 'Laval vs Montreal', team: 'Total Goals',
+    bet: 'Total goals over 5.5', sport: 'hockey', complete: false, risk: null, odds: null,
+    rawResponse: 'LAV745 Over 5.5 goals' }),
+  'BetID: LAV745\nMatch: Laval vs Montreal\nBet: Total goals over 5.5\nRisk: Not provided\nOdds: Not provided\n\nPartner text:\nLAV745 Over 5.5 goals\n\nBet was logged; some details need review in Confirms 🎯');
+  assert.match(notificationText('logged', { ...bet, betId: '', game: '', rawResponse: '' }),
+    /^BetID: Not provided\nMatch: Not provided\n/);
+  for (const rawResponse of [null, undefined, '', ' \n ']) {
+    assert.match(notificationText('logged', { ...bet, rawResponse }), /Partner text:\nNot provided\n\nBet was logged 🎯$/);
+  }
+});
+
+test('long partner text fits Telegram while keeping bet details, review status, and the saved text intact', () => {
+  const input = { ...bet, game: 'G'.repeat(400), team: 'T'.repeat(200), bet: 'B'.repeat(300), complete: false,
+    rawResponse: '🎯'.repeat(8000) };
+  const receipt = notificationText('logged', input);
+  assert.ok(receipt.length <= 4096);
+  assert.ok(receipt.startsWith(`BetID: HAN187\nMatch: ${input.game}\nBet: ${input.team} ${input.bet}\nRisk: $500.00\nOdds: -110\n`));
+  assert.match(receipt, /\n… \[truncated; full text in Confirms\]\n\nBet was logged; some details need review in Confirms 🎯$/);
+  assert.doesNotMatch(receipt, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  assert.equal(input.rawResponse, '🎯'.repeat(8000));
+});
+
+test('grade receipts include the BetID, Eastern game date, and match; deletion receipts stay compact', () => {
+  assert.doesNotMatch(notificationText('delete', bet), /\n|Bettor|Luke|Trevor|HAN187|Bilibili|2026-11-04/);
   assert.match(notificationText('grade', bet), /^BetID: HAN187 · Game Date \(ET\): 2026-11-04\nMatch: Hanwha Life Esports vs Bilibili Gaming\n/);
   assert.match(notificationText('grade', bet), /was graded WIN with net P\/L of \+\$454.55\. ✅$/);
   assert.equal(notificationText('grade', { ...bet, risk: 1, grade: 'LOSS', pl: -1 }),
@@ -128,8 +153,6 @@ test('receipts use compact bet details and grade receipts include the BetID, Eas
   for (const gameAt of [null, '', 'invalid']) assert.match(notificationText('grade', { ...bet, gameAt }), /^BetID: HAN187 · Game Date \(ET\): Not provided\n/);
   assert.equal(notificationText('grade', { ...bet, game: 'Boston Univ. vs Harvard Univ.', team: 'Total Goals', bet: 'Total goals over 5.5', sport: 'hockey', risk: 625, odds: -108, pl: 578.70 }),
     'BetID: HAN187 · Game Date (ET): 2026-11-04\nMatch: Boston Univ. vs Harvard Univ.\nTotal goals over 5.5, risking $625.00 at -108, was graded WIN with net P/L of +$578.70. ✅');
-  assert.match(notificationText('logged', { ...bet, complete: false, risk: null, odds: null }), /Not provided/);
-  assert.match(notificationText('logged', { ...bet, complete: false }), /some details need review in Confirms 🎯$/);
   assert.equal(notificationText('delete', { ...bet, team: 'Gen.G', bet: 'Map 1', risk: 250, odds: 100 }),
     'Gen.G Map 1, risking $250.00 at +100, was deleted from the bet log. 🗑');
   assert.doesNotMatch(notificationText('delete', bet), /\n|Bettor|Luke|graded/);
@@ -145,6 +168,7 @@ test('one receipt per saved revision sends to the original bot/chat and survives
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[0].chatId, '-5550868176');
   assert.equal(f.sent[0].expectedBotId, '1');
+  assert.equal(f.sent[0].text, notificationText('logged', bet));
   assert.match(f.sent[0].text, /was logged 🎯$/);
   assert.match(f.sent[1].text, /was graded WIN/);
   assert.ok(Object.values(f.jobs).every(job => job.status === 'sent'));
@@ -157,6 +181,7 @@ test('webhook receipts use their configured Telegram destination and bot without
   await f.notifications.flush(f.pool);
   assert.equal(f.sent[0].chatId, '@confirmation_channel');
   assert.equal(f.sent[0].expectedBotId, '7');
+  assert.equal(f.sent[0].text, notificationText('logged', bet));
   assert.match(f.sent[0].text, /was logged 🎯$/);
 });
 

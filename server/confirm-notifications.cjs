@@ -21,7 +21,15 @@ function notificationText(kind, bet) {
     const emoji = bet.grade === 'WIN' ? ' ✅' : bet.grade === 'LOSS' ? ' ❌' : '';
     return `${header}${description}, was graded ${bet.grade} with net P/L of ${pl}.${emoji}`;
   }
-  return `${description}, was logged${bet.complete ? '' : '; some details need review in Confirms'} 🎯`;
+  const header = `BetID: ${text(bet.betId, 'Not provided')}\nMatch: ${text(bet.game, 'Not provided')}\nBet: ${selection}\nRisk: ${dollars(bet.risk)}\nOdds: ${odds}\n\nPartner text:\n`;
+  const status = `\n\nBet was logged${bet.complete ? '' : '; some details need review in Confirms'} 🎯`;
+  const rawResponse = String(bet.rawResponse || '').trim() || 'Not provided';
+  const available = 4096 - header.length - status.length;
+  const truncated = '\n… [truncated; full text in Confirms]';
+  // Keep the saved response intact while fitting Telegram's message limit.
+  const reply = rawResponse.length <= available ? rawResponse
+    : rawResponse.slice(0, available - truncated.length).replace(/[\uD800-\uDBFF]$/, '') + truncated;
+  return `${header}${reply}${status}`;
 }
 
 function failureText(message, reason, betIds) {

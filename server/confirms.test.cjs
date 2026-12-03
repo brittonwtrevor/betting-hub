@@ -136,6 +136,8 @@ test('webhook submissions share AI parsing, reports, raw text, and the configure
   const receipt = Object.values(f.data.receipts)[0];
   assert.equal(receipt.chat_id, '@confirmation_channel');
   assert.equal(receipt.bot_id, '1');
+  assert.equal(JSON.parse(receipt.payload).text,
+    `BetID: HAN187\nMatch: Hanwha Life Esports vs Bilibili Gaming\nBet: Hanwha Life Esports Moneyline\nRisk: $1.00\nOdds: -110\n\nPartner text:\n${input.text}\n\nBet was logged 🎯`);
   assert.equal((await f.service.listReportBets())[0].partnerId, 'trevor');
   assert.equal((await f.service.submitWebhook(partner, input)).status, 'parsed');
   await f.makeService().tick();
@@ -195,7 +197,8 @@ test('imports, parses, and persists multiple bets once across repeated reads and
   assert.equal(Object.keys(f.data.receipts).length, 2);
   const receipt = Object.values(f.data.receipts)[0];
   assert.equal(receipt.chat_id, '-5550868176');
-  assert.match(JSON.parse(receipt.payload).text, /was logged 🎯$/);
+  assert.equal(JSON.parse(receipt.payload).text,
+    `BetID: HAN187\nMatch: Hanwha Life Esports vs Bilibili Gaming\nBet: Hanwha Life Esports Moneyline\nRisk: $1.00\nOdds: -110\n\nPartner text:\n${original.text}\n\nBet was logged 🎯`);
   await f.service.tick();
   await f.makeService().tick();
   assert.equal(f.parseCalls, 1);
