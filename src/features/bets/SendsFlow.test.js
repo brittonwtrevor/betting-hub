@@ -71,7 +71,12 @@ test('webhook-enabled partners show both delivery outcomes when sending a bet', 
       const body = JSON.parse(options.body);
       return response({ draft: { ...body, revision: 2, deliveries: [
         { key: 'telegram', name: 'Sam', channel: '-100123', status: 'sent', sentAt: new Date().toISOString() },
-        { key: 'webhook', transport: 'webhook', name: 'Sam', channel: 'https://partner.example/bets', status: 'failed', error: 'Webhook returned HTTP 503.' },
+        { key: 'webhook', transport: 'webhook', name: 'Sam', channel: 'https://partner.example/bets', status: 'failed', error: 'Webhook returned HTTP 503.', attempts: [
+          { attemptedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), status: 'failed', error: 'Webhook DNS lookup failed (ENOTFOUND).',
+            diagnostic: { stage: 'dns', code: 'ENOTFOUND', hostname: 'partner.example', syscall: 'getaddrinfo', errno: -3008, elapsedMs: 25, dnsElapsedMs: 25 } },
+          { attemptedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), status: 'failed', error: 'Webhook returned HTTP 503.',
+            diagnostic: { stage: 'http', code: 'HTTP_503', hostname: 'partner.example', httpStatus: 503, selectedAddress: '8.8.8.8', elapsedMs: 110 } },
+        ] },
       ] } });
     }
     return fallback(url, options);
@@ -85,6 +90,16 @@ test('webhook-enabled partners show both delivery outcomes when sending a bet', 
   const deliveries = within(card).getByRole('list', { name: 'Delivery status' });
   expect(deliveries).toHaveTextContent('Sam (-100123) · Sent');
   expect(deliveries).toHaveTextContent('Sam · Webhook (partner.example) · Failed: Webhook returned HTTP 503.');
+  const summary = within(deliveries).getByText('Webhook attempt log (2)');
+  await user.click(summary);
+  expect(summary.closest('details')).toHaveAttribute('open');
+  const records = within(summary.closest('details')).getAllByText(/"deliveryId": "webhook"/, { selector: 'pre' });
+  expect(records).toHaveLength(2);
+  expect(records[0]).toHaveTextContent('"httpStatus": 503');
+  expect(records[1]).toHaveTextContent('"code": "ENOTFOUND"');
+  expect(records[1]).toHaveTextContent('"syscall": "getaddrinfo"');
+  expect(records[1]).toHaveTextContent('"errno": -3008');
+  expect(records[1]).toHaveTextContent('"elapsedMs": 25');
 });
 
 test('creates and sends a manual bet with an assigned ID and edited instructions', async () => {
