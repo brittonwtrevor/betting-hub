@@ -43,6 +43,25 @@ test('supports multiple fills and leaves ambiguous values blank for review', () 
   assert.equal(validateExtraction({ ...extracted, bets: [{ ...extracted.bets[0], grade: 'WIN', pl: 100000 }] }, message).bets[0].pl, null);
 });
 
+test('CAD markers anywhere keep numeric risk unconverted through extraction, including multiple fills and parlays', async () => {
+  const replies = ['HAN187 CAD$1000 -110 ML', 'CAD$\nHAN187 $1000 -110 ML', 'HAN187 $1000 -110 ML\nCAD$'];
+  for (const text of replies) {
+    const calls = [];
+    const parser = createConfirmParser({ env: { DO_INFERENCE_API_KEY: 'test-secret' }, fetchImpl: async (_url, input) => {
+      calls.push(JSON.parse(input.body));
+      return response({ bets: [{ ...extracted.bets[0], risk: 1000 }, { ...extracted.bets[0], bet: 'Map 1', risk: 50 }], issues: [] });
+    } });
+    assert.deepEqual((await parser.parse({ ...message, text })).bets.map(bet => bet.risk), [1000, 50]);
+    assert.ok(calls[0].messages.some(item => typeof item.content === 'string' && /without currency conversion/.test(item.content)));
+    assert.equal(JSON.parse(calls[0].messages.at(-1).content).reply, text);
+  }
+  const parlayMessage = { ...message, text: 'HAN187 CAD$ HLE ML x Chiefs ML $1000 +200' };
+  const parsed = validateExtraction({ bets: [{ ...extracted.bets[0], bet: 'Parlay: HLE ML x Chiefs ML', risk: 1000, odds: 200 }], issues: [] }, parlayMessage);
+  assert.equal(parsed.bets[0].risk, 1000);
+  assert.equal(parsed.bets[0].odds, 200);
+  assert.equal(parsed.bets[0].bet, 'Parlay: HLE ML x Chiefs ML');
+});
+
 test('manual send instructions provide selection context without supplying the actual risk or price', async () => {
   const manualText = 'Chiefs -3.5 vs Broncos. Play to -110.';
   const reply = { ...message, text: 'CHI145 $250 -105', betIds: ['CHI145'], contexts: [{ betId: 'CHI145',
@@ -274,7 +293,7 @@ test('sends an image with a bet-ID-only caption as multimodal input, including p
   const content = calls[0].messages.at(-1).content;
   assert.equal(JSON.parse(content[0].text).reply, 'HAN187');
   assert.deepEqual(content[1], { type: 'image_url', image_url: { url: image } });
-  assert.match(calls[0].messages[1].content, /Cost plus separately charged Fees/);
+  assert.ok(calls[0].messages.some(item => typeof item.content === 'string' && /Cost plus separately charged Fees/.test(item.content)));
   assert.doesNotMatch(JSON.stringify(calls[0]), /api.telegram.org|test-secret|5550868176/);
 });
 

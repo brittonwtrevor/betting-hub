@@ -1,5 +1,6 @@
 const { mysqlOptions } = require('./lol.cjs');
 const { messageImage } = require('./telegram-media.cjs');
+const { hasCadMarker, currencySnapshot } = require('./currency.cjs');
 
 const POLL_INTERVAL_MS = 10000;
 const messageKinds = ['message', 'edited_message', 'channel_post', 'edited_channel_post'];
@@ -12,7 +13,7 @@ const safeError = error => error.telegramSafe ? error.message : error.code === '
   ? 'Configure the app database before receiving Telegram messages.'
   : 'Telegram messages could not be saved. Receiving will retry without advancing past unsaved updates.';
 
-function createTelegramReceiver({ telegramService, sendsService, env = process.env, createPool,
+function createTelegramReceiver({ telegramService, sendsService, currencyService, env = process.env, createPool,
   now = () => new Date(), logger = console, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval } = {}) {
   let pool;
   let schema;
@@ -39,6 +40,10 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
         bot_id BIGINT NOT NULL, update_id BIGINT NOT NULL, bet_id CHAR(6) NOT NULL,
         draft_id VARCHAR(36) NOT NULL, send_context JSON NULL,
         PRIMARY KEY (bot_id, update_id, bet_id), INDEX bet_messages (bet_id, bot_id, update_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      await pool.query(`CREATE TABLE IF NOT EXISTS hub_telegram_currency_snapshots (
+        bot_id BIGINT NOT NULL, update_id BIGINT NOT NULL, payload JSON NOT NULL,
+        PRIMARY KEY (bot_id, update_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
     })().catch(error => { schema = null; throw error; });
     await schema;
@@ -76,9 +81,11 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
           const text = message?.text ?? message?.caption ?? '';
           return { update, kind, message, text, ids: extractBetIds(text) };
         });
+        const receivedAt = now();
+        const cadSnapshot = records.some(record => hasCadMarker(record.text))
+          ? await currencyService?.snapshot('CAD$', receivedAt.toISOString()) ?? currencySnapshot('CAD$', null, receivedAt.toISOString()) : null;
         const ids = [...new Set(records.flatMap(record => record.ids))];
         const sends = new Map((ids.length ? await sendsService.findByBetIds(ids) : []).map(send => [send.betId, send]));
-        const receivedAt = now();
         const nextOffset = updates.length ? Math.max(...updates.map(update => update.update_id)) + 1 : offset;
         await connection.beginTransaction();
         try {
@@ -90,6 +97,9 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE update_id = update_id`,
             [botId, update.update_id, kind, message?.chat?.id ?? null, message?.message_id ?? null,
               message?.from?.id ?? message?.sender_chat?.id ?? null, text, JSON.stringify(candidates), JSON.stringify(update), receivedAt.toISOString()]);
+            if (hasCadMarker(text)) await connection.execute(`INSERT INTO hub_telegram_currency_snapshots
+              (bot_id, update_id, payload) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE update_id = update_id`,
+            [botId, update.update_id, JSON.stringify(cadSnapshot)]);
             for (const betId of candidates) {
               const send = sends.get(betId);
               if (!send) continue;
@@ -169,7 +179,9 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
       const [rows] = await db.execute(`SELECT inbox.*, COALESCE((SELECT JSON_ARRAYAGG(bets.bet_id)
         FROM hub_telegram_message_bets bets WHERE bets.bot_id = inbox.bot_id AND bets.update_id = inbox.update_id), JSON_ARRAY()) AS matched_bet_ids,
         COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT('betId', context.bet_id, 'draftId', context.draft_id, 'context', context.send_context))
-        FROM hub_telegram_message_bets context WHERE context.bot_id = inbox.bot_id AND context.update_id = inbox.update_id), JSON_ARRAY()) AS send_contexts
+        FROM hub_telegram_message_bets context WHERE context.bot_id = inbox.bot_id AND context.update_id = inbox.update_id), JSON_ARRAY()) AS send_contexts,
+        (SELECT currency.payload FROM hub_telegram_currency_snapshots currency
+          WHERE currency.bot_id = inbox.bot_id AND currency.update_id = inbox.update_id) AS currency_snapshot
         FROM hub_telegram_inbox inbox WHERE bot_id = ? AND message_id IS NOT NULL
         AND (EXISTS (SELECT 1 FROM hub_telegram_message_bets linked
           WHERE linked.bot_id = inbox.bot_id AND linked.update_id = inbox.update_id AND (
@@ -206,6 +218,7 @@ function createTelegramReceiver({ telegramService, sendsService, env = process.e
           senderUsername: message.from?.username || '',
           text: row.raw_text, hasMedia: !message.text && !!(message.photo || message.document || message.video || message.voice || message.audio || message.sticker),
           candidateBetIds: parseJson(row.candidate_bet_ids), betIds: parseJson(row.matched_bet_ids), contexts: parseJson(row.send_contexts) || [], receivedAt: row.received_at,
+          currencySnapshot: row.currency_snapshot == null ? null : parseJson(row.currency_snapshot),
         };
       });
       return { messages, updateCount: messages.length, fetchedAt: now().toISOString(), receiver: {

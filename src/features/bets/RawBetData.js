@@ -12,6 +12,7 @@ const columns = [
   ['rawResponse', 'Raw response'],
 ];
 const exportColumns = [...columns, ['splitPercent', 'Split (%)'], ['yourRisk', 'Your risk'], ['yourShare', 'Your P/L'],
+  ['originalCurrency', 'Original currency'], ['originalRisk', 'Original risk'], ['conversionRate', 'CAD to USD rate'], ['convertedRiskUsd', 'Original converted risk USD'], ['conversionLockedAt', 'Conversion locked at (UTC)'],
   ['id', 'Bet row ID'], ['partnerId', 'Partner ID'], ['placedAt', 'Placed at (UTC)'], ['gradedAt', 'Graded at (UTC)']];
 const sportNames = { lol: 'League of Legends', hockey: 'Hockey', nascar: 'NASCAR' };
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });

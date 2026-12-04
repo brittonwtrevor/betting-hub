@@ -14,6 +14,20 @@ const base = { id: 'bet-1', sourceId: id, revision: 1, partnerId: 'trevor', part
   ...normalizeFields({ betId: 'HAN187', game: 'Hanwha Life Esports vs Bilibili Gaming', team: 'Hanwha Life Esports', bet: 'Moneyline', risk: 1, odds: -110, grade: 'UNGRADED' }) };
 const response = (value, ok = true) => ({ ok, json: async () => value });
 let stored;
+test('shows original CAD risk beside editable USD risk and grades using USD', async () => {
+  Object.assign(stored.sources[0].bets[0], { risk: 740, originalCurrency: 'CAD', originalRisk: 1000,
+    convertedRiskUsd: 740, conversionRate: 0.74, conversionLockedAt: reply.date });
+  render(<ConfirmsInbox />);
+  await screen.findByLabelText('Risk for bet-1');
+  expect(screen.getByLabelText('Risk for bet-1')).toHaveValue('740');
+  expect(screen.getByText(/USD risk · Original: CAD\$1,000\.00/)).toHaveTextContent('1 CAD = US$0.74');
+  fireEvent.change(screen.getByLabelText('Grade for bet-1'), { target: { value: 'WIN' } });
+  expect(screen.getByLabelText('P/L for bet-1')).toHaveTextContent('+$672.73');
+  fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+  await waitFor(() => expect(stored.sources[0].bets[0].grade).toBe('WIN'));
+  expect(stored.sources[0].bets[0].risk).toBe(740);
+  expect(stored.sources[0].bets[0].originalRisk).toBe(1000);
+});
 beforeEach(() => {
   window.history.replaceState(null, '', '/'); window.scrollTo = jest.fn();
   stored = { sources: [{ id, revision: 2, status: 'parsed', message: reply, partner: { name: 'Trevor' }, issues: [], bets: [{ ...base }] }],

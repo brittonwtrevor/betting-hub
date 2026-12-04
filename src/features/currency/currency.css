@@ -1,0 +1,8 @@
+.currency-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; }
+.currency-heading p { margin-top: 8px; font-size: 12px; }
+.currency-form { padding: 20px; }
+.currency-form p { margin-top: 12px; font-size: 12px; line-height: 1.6; }
+.currency-rate { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; font-size: 13px; }
+.currency-rate > span { padding-bottom: 10px; }
+.currency-rate label { display: flex; flex-direction: column; gap: 8px; font-size: 12px; font-weight: 600; }
+.currency-rate input { width: 155px; min-height: 35px; border: 1px solid #d9dfe7; border-radius: 5px; padding: 8px 10px; font: inherit; }

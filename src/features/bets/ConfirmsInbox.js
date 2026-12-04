@@ -110,7 +110,9 @@ function ConfirmationRow({ bet, onSave, onDelete }) {
         rows={/^parlay\b/i.test(edited.bet || '') ? 3 : 1} disabled={busy} onChange={event => change('bet', event.target.value)} />
         {bet.parlayFromReply && edited.bet === bet.bet && edited.bet !== bet.parlayFromReply && <button type="button"
           className="button button-secondary confirmation-use-parlay" disabled={busy} onClick={() => change('bet', bet.parlayFromReply)}>Use parlay legs from reply</button>}</td>
-      <td>{input('risk', 'Risk', 16, 'decimal')}</td><td>{input('odds', 'Odds', 16, 'text')}</td>
+      <td>{input('risk', 'Risk', 16, 'decimal')}{bet.originalCurrency === 'CAD' && <small title={bet.conversionLockedAt ? 'Rate saved: ' + eastern(bet.conversionLockedAt) + ' ET' : undefined}>
+        USD risk · Original: {bet.originalRisk == null ? 'not provided' : 'CAD$' + Number(bet.originalRisk).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+        {' · 1 CAD = US$' + bet.conversionRate}{edited.risk != null && Number(edited.risk) !== bet.convertedRiskUsd ? ' · USD risk edited' : ''}</small>}</td><td>{input('odds', 'Odds', 16, 'text')}</td>
       <td><select aria-label={`Grade for ${bet.id}`} value={edited.grade} disabled={busy} onChange={event => change('grade', event.target.value)}>{grades.map(grade => <option key={grade} value={grade}>{grade === 'UNGRADED' ? 'Ungraded' : grade}</option>)}</select></td>
       <td>{edited.grade === 'PARTRETURN' ? input('partialReturn', 'PARTRETURN net P/L', 16, 'text') : '—'}</td>
       <td><output aria-label={`P/L for ${bet.id}`} className={pl > 0 ? 'confirm-profit' : pl < 0 ? 'confirm-loss' : ''}>{money(pl)}</output>{dirty && <small>Unsaved</small>}</td>

@@ -137,6 +137,16 @@ test('long partner text fits Telegram while keeping bet details, review status, 
   assert.equal(input.rawResponse, '🎯'.repeat(8000));
 });
 
+test('CAD receipts show both currencies and the locked rate while respecting the Telegram length limit', () => {
+  const input = { ...bet, risk: 740, originalCurrency: 'CAD', originalRisk: 1000, conversionRate: 0.74,
+    rawResponse: 'CAD$' + '🎯'.repeat(8000) };
+  const receipt = notificationText('logged', input);
+  assert.match(receipt, /Risk: US\$740\.00\nOriginal risk: CAD\$1,000\.00\nConversion: 1 CAD = US\$0\.740000\nOdds: -110/);
+  assert.ok(receipt.length <= 4096);
+  assert.match(receipt, /Bet was logged 🎯$/);
+  assert.equal(input.originalRisk, 1000);
+});
+
 test('grade receipts include the BetID, Eastern game date, and match; deletion receipts stay compact', () => {
   assert.doesNotMatch(notificationText('delete', bet), /\n|Bettor|Luke|Trevor|HAN187|Bilibili|2026-11-04/);
   assert.match(notificationText('grade', bet), /^BetID: HAN187 · Game Date \(ET\): 2026-11-04\nMatch: Hanwha Life Esports vs Bilibili Gaming\n/);

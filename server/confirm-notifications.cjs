@@ -21,7 +21,9 @@ function notificationText(kind, bet) {
     const emoji = bet.grade === 'WIN' ? ' ✅' : bet.grade === 'LOSS' ? ' ❌' : '';
     return `${header}${description}, was graded ${bet.grade} with net P/L of ${pl}.${emoji}`;
   }
-  const header = `BetID: ${text(bet.betId, 'Not provided')}\nMatch: ${text(bet.game, 'Not provided')}\nBet: ${selection}\nRisk: ${dollars(bet.risk)}\nOdds: ${odds}\n\nPartner text:\n`;
+  const conversion = bet.originalCurrency === 'CAD' && bet.conversionRate != null
+    ? `\nOriginal risk: ${bet.originalRisk == null ? 'Not provided' : 'CAD$' + Number(bet.originalRisk).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}\nConversion: 1 CAD = US$${Number(bet.conversionRate).toFixed(6)}` : '';
+  const header = `BetID: ${text(bet.betId, 'Not provided')}\nMatch: ${text(bet.game, 'Not provided')}\nBet: ${selection}\nRisk: ${bet.originalCurrency === 'CAD' && bet.risk != null ? 'US' : ''}${dollars(bet.risk)}${conversion}\nOdds: ${odds}\n\nPartner text:\n`;
   const status = `\n\nBet was logged${bet.complete ? '' : '; some details need review in Confirms'} 🎯`;
   const rawResponse = String(bet.rawResponse || '').trim() || 'Not provided';
   const available = 4096 - header.length - status.length;
@@ -35,6 +37,7 @@ function notificationText(kind, bet) {
 function failureText(message, reason, betIds) {
   const ids = betIds || message.candidateBetIds || message.betIds || [];
   const header = `⚠️ Bet ID: ${ids.join(', ') || 'Not provided'}\n`;
+  if (reason === 'currency') return `${header}This message includes CAD$, but no CAD→USD rate was saved when it arrived. No bet was logged. The USD risk needs manual entry in Confirms. Set a rate in Currency Conversion for future submissions.`;
   if (reason === 'unmatched') return `${header}I couldn't match this Bet ID to a bet sent to this Telegram chat. These bets were not logged. Please check the Bet ID and resend your bet details, including selection, risk amount, and odds.`;
   return `${header}I couldn't parse your bet submission. No bet was logged from this submission. Please edit your message to include the selection, risk amount, and odds, or have the bet entered manually in Confirms.`;
 }

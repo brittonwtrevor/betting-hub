@@ -8,7 +8,7 @@ function update(id, text, kind = 'message', more = {}) {
   return { update_id: id, [kind]: { message_id: 10, date: 1793815200, chat: { id: -10012345, title: 'trevor_partner', username: 'trevor_partner' }, from: { id: 123, username: 'trevor' }, ...(text == null ? {} : { text }), ...more } };
 }
 function fixture(options = {}) {
-  let saved = { states: {}, inbox: {}, bets: {} };
+  let saved = { states: {}, inbox: {}, bets: {}, currency: {} };
   let transaction;
   let time = new Date(date);
   let updates = options.updates || [];
@@ -30,6 +30,8 @@ function fixture(options = {}) {
     else if (sql.startsWith('INSERT INTO hub_telegram_inbox')) {
       const [bot_id, update_id, kind, chat_id, message_id, sender_id, raw_text, candidate_bet_ids, raw_update, received_at] = p;
       saved.inbox[`${bot_id}:${update_id}`] ||= { bot_id, update_id, kind, chat_id, message_id, sender_id, raw_text, candidate_bet_ids, raw_update, received_at };
+    } else if (sql.startsWith('INSERT INTO hub_telegram_currency_snapshots')) {
+      saved.currency[`${p[0]}:${p[1]}`] ||= p[2];
     } else if (sql.startsWith('INSERT INTO hub_telegram_message_bets')) {
       const [bot_id, update_id, bet_id, draft_id, send_context] = p;
       saved.bets[`${bot_id}:${update_id}:${bet_id}`] ||= { bot_id, update_id, bet_id, draft_id, send_context };
@@ -61,6 +63,7 @@ function fixture(options = {}) {
           || context.deliveries?.some(delivery => delivery.chatId === String(row.chat_id));
         });
       }).reverse().slice(0, 100).map(row => ({ ...row,
+        currency_snapshot: saved.currency[`${row.bot_id}:${row.update_id}`] ?? null,
         matched_bet_ids: JSON.stringify(Object.values(saved.bets).filter(bet => bet.bot_id === row.bot_id && bet.update_id === row.update_id).map(bet => bet.bet_id)),
         send_contexts: JSON.stringify(Object.values(saved.bets).filter(bet => bet.bot_id === row.bot_id && bet.update_id === row.update_id).map(bet => ({ betId: bet.bet_id, draftId: bet.draft_id, context: JSON.parse(bet.send_context) }))),
       }))];
@@ -88,7 +91,7 @@ function fixture(options = {}) {
   const sendsService = { async findByBetIds(ids) {
     return ids.filter(id => ['BOS145', 'BUX234'].includes(id)).map(betId => ({ betId, draftId: `draft-${betId}`, context }));
   } };
-  const makeReceiver = () => createTelegramReceiver({ env: { ...env, ...options.env }, telegramService, sendsService, createPool: () => pool, now: () => time,
+  const makeReceiver = () => createTelegramReceiver({ env: { ...env, ...options.env }, telegramService, sendsService, currencyService: options.currencyService, createPool: () => pool, now: () => time,
     logger: { error: value => errors.push(value) }, setIntervalImpl: (callback, ms) => { scheduled = callback; interval = ms; return { unref() {} }; },
     clearIntervalImpl: () => { cleared = true; },
   });
@@ -100,6 +103,45 @@ function fixture(options = {}) {
 test('extracts distinct six-character IDs without mistaking larger words for a send', () => {
   assert.deepEqual(extractBetIds('bos145 ML -110 $500, BOS145; BUX234 -1.5 +150 200. BAD999'), ['BOS145', 'BUX234', 'BAD999']);
   assert.deepEqual(extractBetIds('ABOS145 BOS1456 _BOS145 BOS145_'), []);
+});
+
+test('locks a CAD rate with the received event, preserves it on replay and snapshots edits separately', async () => {
+  const { currencySnapshot } = require('./currency.cjs');
+  let rate = 0.74;
+  const currencyService = { async snapshot(text, receivedAt) { return currencySnapshot(text, { cadUsdRate: rate, revision: rate === 0.74 ? 2 : 3 }, receivedAt); } };
+  const raw = update(42, 'BOS145 ML -110 $1000 CAD$');
+  const f = fixture({ updates: [raw], currencyService });
+  await f.receiver.poll();
+  const [first] = (await f.receiver.readInbox()).messages;
+  assert.deepEqual(first.currencySnapshot, { originalCurrency: 'CAD', conversionRate: 0.74, conversionRateRevision: 2, conversionLockedAt: date });
+  assert.equal(first.text, raw.message.text);
+  rate = 0.8;
+  f.saved.states['123456789'].next_offset = 42;
+  await f.makeReceiver().poll();
+  assert.equal((await f.receiver.readInbox()).messages[0].currencySnapshot.conversionRate, 0.74);
+  f.setTime('2026-11-04T19:00:00.000Z');
+  f.setUpdates([update(43, 'BOS145 ML -110 CAD$2000', 'edited_message')]);
+  await f.receiver.poll();
+  const events = (await f.receiver.readInbox()).messages;
+  assert.equal(events[0].currencySnapshot.conversionRate, 0.8);
+  assert.equal(events[0].currencySnapshot.conversionLockedAt, '2026-11-04T19:00:00.000Z');
+  assert.equal(events[1].currencySnapshot.conversionRate, 0.74);
+});
+
+test('a failed currency snapshot write rolls back receipt and cursor; nonmarkers keep USD and captions support CAD$', async () => {
+  const f = fixture({ updates: [update(42, 'BOS145 CAD$1000 -110')], fail: sql => sql.startsWith('INSERT INTO hub_telegram_currency_snapshots') });
+  assert.match((await f.receiver.poll()).error, /without advancing/);
+  assert.equal(Object.keys(f.saved.inbox).length, 0);
+  assert.equal(f.saved.states['123456789'].next_offset, null);
+  f.setFail(null);
+  f.setUpdates([update(42, 'BOS145 CAD $1000 -110'), update(43, 'BOS145 cad$1000 -110', 'message', { message_id: 11 }),
+    update(44, null, 'message', { message_id: 12, caption: 'BOS145 $1000 -110 CAD$', photo: [{ file_id: 'test' }] })]);
+  await f.receiver.poll();
+  const messages = (await f.receiver.readInbox()).messages;
+  assert.equal(messages[0].currencySnapshot.originalCurrency, 'CAD');
+  assert.equal(messages[0].currencySnapshot.conversionRate, null);
+  assert.equal(messages[1].currencySnapshot, null);
+  assert.equal(messages[2].currencySnapshot, null);
 });
 
 test('parser backlog includes unmatched IDs only in configured partner chats', async () => {

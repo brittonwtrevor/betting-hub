@@ -23,7 +23,7 @@ const contentTypes = {
 
 const digest = value => createHash('sha256').update(value).digest();
 
-function createHandler({ username, password, directory, requireHttps = true, upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService }) {
+function createHandler({ username, password, directory, requireHttps = true, upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService }) {
   if (!username || !password || username.includes(':') || /[\r\n]/.test(username)) {
     throw new Error('Set APP_AUTH_USERNAME and APP_AUTH_PASSWORD before starting Betting Hub.');
   }
@@ -238,6 +238,30 @@ function createHandler({ username, password, directory, requireHttps = true, upc
         return json(error.code === 'DB_NOT_CONFIGURED' ? 503 : 502, { message });
       }
     }
+    if (pathname === '/api/currency-conversion') {
+      const json = (status, value) => reply(response, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8' }, head);
+      if (!['GET', 'HEAD', 'PATCH'].includes(request.method)) return json(405, { message: 'Use GET or PATCH for currency settings.' });
+      try {
+        if (!currencyService) return json(503, { message: 'Currency settings are unavailable.' });
+        if (request.method !== 'PATCH') return json(200, { settings: await currencyService.settings() });
+        if (request.headers['x-betting-hub'] !== 'currency-conversion' || request.headers['sec-fetch-site'] === 'cross-site') return json(403, { message: 'Open Currency Conversion in Betting Hub to save the rate.' });
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) return json(415, { message: 'Currency settings require JSON.' });
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of request) {
+          size += Buffer.byteLength(chunk);
+          if (size > 4096) return json(413, { message: 'This currency settings request is too large.' });
+          chunks.push(Buffer.from(chunk));
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+        catch { return json(400, { message: 'Invalid currency settings JSON.' }); }
+        return json(200, { settings: await currencyService.save(body) });
+      } catch (error) {
+        if (error.currencySafe) return json(error.status || 400, { message: error.message });
+        return json(error.code === 'DB_NOT_CONFIGURED' ? 503 : 502, { message: 'Unable to load or save the conversion rate. Try refreshing.' });
+      }
+    }
     const lukeRoute = /^\/api\/luke-originator(?:\/(settlements|caps)\/([A-Z]{3}\d{3}))?$/.exec(pathname);
     if (lukeRoute) {
       const action = lukeRoute[1];
@@ -424,16 +448,17 @@ if (require.main === module) {
     const sendsService = require('./sends.cjs').createSendsService({ partnersService });
     const projectTasksService = require('./project-tasks.cjs').createProjectTasksService();
     const telegramService = require('./telegram.cjs').createTelegramService();
+    const currencyService = require('./currency.cjs').createCurrencyService();
     const partnerMessagesService = require('./partner-messages.cjs').createPartnerMessagesService({ partnersService, telegramService });
-    const telegramReceiver = require('./telegram-receiver.cjs').createTelegramReceiver({ telegramService, sendsService });
-    const confirmsService = require('./confirms.cjs').createConfirmsService({ telegramReceiver, sendsService, telegramService, partnersService });
+    const telegramReceiver = require('./telegram-receiver.cjs').createTelegramReceiver({ telegramService, sendsService, currencyService });
+    const confirmsService = require('./confirms.cjs').createConfirmsService({ telegramReceiver, sendsService, telegramService, partnersService, currencyService });
     const lukeOriginatorService = require('./luke-originator.cjs').createLukeOriginatorService({ confirmsService });
     const handler = createHandler({
       username: process.env.APP_AUTH_USERNAME,
       password: process.env.APP_AUTH_PASSWORD,
       directory: path.join(__dirname, '..', development ? 'public' : '_static'),
       requireHttps: !development && process.env.APP_ALLOW_HTTP !== 'true',
-      upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService,
+      upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService,
     });
     const port = Number(process.env.PORT || 8080);
     const server = http.createServer(handler).listen(port, development ? '127.0.0.1' : '0.0.0.0', () => {
@@ -447,7 +472,7 @@ if (require.main === module) {
       await partnerMessagesService.close();
       await confirmsService.close();
       await telegramReceiver.close();
-      await Promise.allSettled([telegramService.close(), sendsService.close(), upcomingGamesService.close(), hockeyGamesService.close(), partnersService.close(), feedHealthService.close(), projectTasksService.close(), lukeOriginatorService.close()]);
+      await Promise.allSettled([telegramService.close(), sendsService.close(), upcomingGamesService.close(), hockeyGamesService.close(), partnersService.close(), feedHealthService.close(), projectTasksService.close(), lukeOriginatorService.close(), currencyService.close()]);
     }
     process.once('SIGTERM', () => { void shutdown(); });
     process.once('SIGINT', () => { void shutdown(); });

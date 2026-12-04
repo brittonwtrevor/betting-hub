@@ -7,6 +7,7 @@ const { recordMetadata, migrateRecords, iso } = require('./confirm-record.cjs');
 const { createConfirmNotifications } = require('./confirm-notifications.cjs');
 const { originalFill } = require('./original-fill.cjs');
 const { chatId } = require('./telegram.cjs');
+const { requireCurrencyRate, convertExtractedRisk, conversionFields } = require('./currency.cjs');
 const decode = value => typeof value === 'string' ? JSON.parse(value) : value;
 const fail = (message, status = 400) => Object.assign(new Error(message), { status, confirmSafe: true });
 const sourceId = message => createHash('sha256').update(JSON.stringify([String(message.botId), String(message.chatId), String(message.messageId)])).digest('hex');
@@ -15,7 +16,7 @@ function reportSplit(bps, risk, profit) {
   return { splitPercent: bps / 100, yourRisk: splitAmount(risk, bps), yourShare: splitAmount(profit, bps) };
 }
 
-function createConfirmsService({ env = process.env, telegramReceiver, sendsService, telegramService, partnersService,
+function createConfirmsService({ env = process.env, telegramReceiver, sendsService, telegramService, partnersService, currencyService,
   parser = createConfirmParser({ env, readImages: message => telegramReceiver.readImages(message) }),
   createPool, now = () => new Date(), makeId = randomUUID, logger = console } = {}) {
   let pool, schema, timer, pending, notificationTimer, notificationPending;
@@ -125,6 +126,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
     const id = makeId();
     const at = now().toISOString();
     const [[origin]] = await connection.execute('SELECT * FROM hub_confirm_sources WHERE id = ? FOR UPDATE', [source]);
+    if (actor === 'AI') fields = convertExtractedRisk(fields, decode(origin.payload).message);
     fields = { ...fields, ...recordMetadata(decode(origin.payload), fields, at) };
     await connection.execute('INSERT INTO hub_confirm_bets (id, source_id, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
       [id, source, JSON.stringify(fields), at, at]);
@@ -152,7 +154,9 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
           [now().getTime() + 60000, source.id, source.revision]);
         if (!claimed.affectedRows) continue;
         try {
-          const result = await parser.parse(decode(source.payload).message);
+          const message = decode(source.payload).message;
+          requireCurrencyRate(message);
+          const result = await parser.parse(message);
           await transaction(async tx => {
             const [[current]] = await tx.execute('SELECT * FROM hub_confirm_sources WHERE id = ? FOR UPDATE', [source.id]);
             const [existing] = await tx.execute('SELECT * FROM hub_confirm_bets WHERE source_id = ?', [source.id]);
@@ -177,7 +181,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
             await tx.execute(`UPDATE hub_confirm_sources SET status = 'error', last_error = ?, retry_at_ms = ?,
               attempts = ?, lease_until_ms = 0, updated_at = ? WHERE id = ? AND revision = ? AND status = 'processing'`,
             [message, now().getTime() + 60000, error.retryable ? Number(source.attempts) + 1 : 3, now().toISOString(), source.id, source.revision]);
-            await notifications.enqueueFailure(tx, source.id, source.revision, decode(current.payload), 'parse');
+            await notifications.enqueueFailure(tx, source.id, source.revision, decode(current.payload), error.currencySafe ? 'currency' : 'parse');
           });
         }
       }
@@ -251,6 +255,8 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
         chat: partner.name, from: partner.name, senderName: partner.name,
         date: submission.placedAt || at, receivedAt: at, text: submission.text,
         betIds: [submission.betId], contexts: [{ ...send, context }] };
+      // Webhook confirmations share the same USD accounting and receipt path.
+      message.currencySnapshot = await currencyService?.snapshot(message.text, at) ?? null;
       const payload = { message, partner: { id: partner.id, name: partner.name }, issues: [], requestHash,
         ingestionId: randomUUID(), notificationBotId: String(config.bot.id), notificationChatId };
       return transaction(async connection => {
@@ -275,7 +281,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
       const db = await database();
       const [[rows], partners] = await Promise.all([db.query(`SELECT b.id, bet_id, partner_id, partner_name, bet_date, bet_at,
         game, team, bet, sport, league, risk, odds, grade, partial_return, pl, graded_at, raw_response,
-        ${includeOriginal ? 'b.payload AS record_payload, b.source_id AS history_source_id,' : ''}
+        b.payload AS record_payload, ${includeOriginal ? 'b.source_id AS history_source_id,' : ''}
         COALESCE(b.telegram_chat_id, CAST(s.chat_id AS CHAR)) AS telegram_chat_id,
         JSON_UNQUOTE(JSON_EXTRACT(s.payload, '$.message.chatUsername')) AS chat_username
         FROM hub_confirm_bets b LEFT JOIN hub_confirm_sources s ON s.id = b.source_id
@@ -325,6 +331,7 @@ function createConfirmsService({ env = process.env, telegramReceiver, sendsServi
           sport: row.sport, league: row.league, stake, odds: row.odds,
           status: row.grade, partialReturn: row.partial_return === null ? null : Number(row.partial_return),
           settledProfit, gradedAt: row.graded_at, rawResponse: row.raw_response || '',
+          ...conversionFields(decode(row.record_payload)),
           ...(includeOriginal ? originalFill(decode(row.record_payload), historyByBet.get(row.id)) : {}),
           ...reportSplit(splitToBps(partner?.splitPercent) ?? fullSplitBps, stake, settledProfit),
         };

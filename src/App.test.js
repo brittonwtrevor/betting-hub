@@ -21,7 +21,7 @@ test('opens Monitoring and reports missing publication timestamps', async () => 
   render(<App />);
   expect(document.title).toBe('Monitoring · Betting Hub');
   const nav = screen.getByRole('navigation', { name: 'Main navigation' });
-  expect(within(nav).getAllByRole('link')).toHaveLength(11);
+  expect(within(nav).getAllByRole('link')).toHaveLength(12);
   expect(within(nav).queryByRole('link', { name: 'Telegram', exact: true })).not.toBeInTheDocument();
   const sources = screen.getByRole('table', { name: 'Source health' });
   expect(within(sources).getAllByText('Not connected')).toHaveLength(5);
@@ -43,6 +43,7 @@ test('supports every workspace and sports deep links, including hash navigation'
     ['/partners', 'Partner Accounting'], ['/analytics', 'Analytics'],
     ['/partner-messages', 'Partner Messages'],
     ['/luke-originator', 'Luke Originator'],
+    ['/currency-conversion', 'Currency Conversion'],
     ['/project-management', 'Project Management'], ['/', 'Monitoring'],
   ];
   for (const [path, label] of destinations) {

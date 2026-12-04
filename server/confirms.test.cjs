@@ -104,7 +104,7 @@ function fixture(options = {}) {
     return { ...validateExtraction(options.extraction || extraction, message), model: 'test-cheap-model', usage: { inputTokens: 500, outputTokens: 100 } };
   } };
   const makeService = () => createConfirmsService({ env: { LOL_DO_DB_HOST: 'test', LOL_DO_DB_USER: 'test', LOL_DO_DB_PASSWORD: 'test', LOL_DO_DB_NAME: 'test' },
-    telegramReceiver, parser, telegramService: options.telegramService, partnersService: options.partnersService, createPool: () => pool, now: () => time, makeId: () => `bet-${++nextId}`, logger: { error() {} },
+    telegramReceiver, parser, telegramService: options.telegramService, partnersService: options.partnersService, currencyService: options.currencyService, createPool: () => pool, now: () => time, makeId: () => `bet-${++nextId}`, logger: { error() {} },
     sendsService: options.sendsService ?? { async findByBetIds(ids) { return ids.filter(id => ['HAN187', 'BOS145'].includes(id)).map(betId => ({ betId })); } },
   });
   return { service: makeService(), makeService, get data() { return data; }, get parseCalls() { return parseCalls; }, trace,
@@ -203,6 +203,99 @@ test('imports, parses, and persists multiple bets once across repeated reads and
   await f.makeService().tick();
   assert.equal(f.parseCalls, 1);
   assert.equal(Object.keys(f.data.bets).length, 2);
+});
+
+test('CAD risk converts once from the received snapshot before receipts, audit, reports, P/L and partner splits', async () => {
+  const { currencySnapshot } = require('./currency.cjs');
+  const text = 'HAN187 $1000 -110 ML\nCAD$';
+  const f = fixture({ extraction: { bets: [{ ...extraction.bets[0], risk: 1000 }], issues: [] },
+    partnersService: { async list() { return [{ id: 'trevor', name: 'Trevor', splitPercent: 50 }]; } },
+    currencyService: { async snapshot() { throw new Error('Must use the received snapshot, never a later setting.'); } } });
+  f.setMessages([{ ...original, text, currencySnapshot: currencySnapshot(text, { cadUsdRate: 0.74, revision: 2 }, original.receivedAt) }]);
+  await f.service.tick();
+  const [bet] = (await f.service.list()).sources[0].bets;
+  assert.equal(bet.risk, 740);
+  assert.equal(bet.originalRisk, 1000);
+  assert.equal(bet.odds, -110);
+  assert.equal(bet.rawResponse, text);
+  assert.equal(bet.conversionRate, 0.74);
+  const receipt = JSON.parse(Object.values(f.data.receipts)[0].payload).text;
+  assert.match(receipt, /Risk: US\$740\.00/);
+  assert.match(receipt, /Original risk: CAD\$1,000\.00/);
+  assert.match(receipt, /Conversion: 1 CAD = US\$0\.740000/);
+  assert.equal(JSON.parse(f.data.audit[0][4]).after.risk, 740);
+  const pending = (await f.service.listReportBets())[0];
+  assert.equal(pending.stake, 740);
+  assert.equal(pending.yourRisk, 370);
+  assert.equal(pending.originalRisk, 1000);
+  await f.makeService().tick();
+  assert.equal(f.parseCalls, 1);
+  const graded = await f.service.update(bet.id, { ...bet, grade: 'WIN', conversionRate: 0.99, originalRisk: 99999 });
+  assert.equal(graded.risk, 740);
+  assert.equal(graded.pl, 672.73);
+  assert.equal(graded.originalRisk, 1000);
+  assert.equal(graded.conversionRate, 0.74);
+  const settled = (await f.service.listReportBets())[0];
+  assert.equal(settled.settledProfit, 672.73);
+  assert.equal(settled.yourShare, 336.37);
+  f.setMessages([{ ...original, text: 'HAN187 CAD$2000 -110 ML', updateId: 43, receivedAt: '2026-11-04T19:00:00.000Z',
+    currencySnapshot: currencySnapshot('CAD$', { cadUsdRate: 0.8, revision: 3 }, '2026-11-04T19:00:00.000Z') }]);
+  await f.service.tick();
+  const editedSource = (await f.service.list()).sources[0];
+  assert.equal(editedSource.status, 'review');
+  assert.equal(editedSource.bets[0].risk, 740);
+  assert.equal(editedSource.bets[0].conversionRate, 0.74);
+});
+
+test('CAD conversion stays locked across failed AI attempts and applies to every fill in the tagged message', async () => {
+  const { currencySnapshot } = require('./currency.cjs');
+  let attempts = 0;
+  const f = fixture({ async parse(message) {
+    if (!attempts++) throw Object.assign(new Error('Retry'), { confirmSafe: true, retryable: true });
+    return validateExtraction({ bets: [{ ...extraction.bets[0], risk: 1000 }, { ...extraction.bets[0], bet: 'Map 1', risk: 50 }], issues: [] }, message);
+  } });
+  f.setMessages([{ ...original, text: 'HAN187 ML $1000 -110; Map 1 $50 -110 CAD$',
+    currencySnapshot: currencySnapshot('CAD$', { cadUsdRate: 0.74, revision: 1 }, original.receivedAt) }]);
+  await f.service.tick();
+  f.setTime('2026-11-04T18:20:00.000Z');
+  await f.makeService().tick();
+  assert.deepEqual((await f.service.list()).sources[0].bets.map(bet => bet.risk), [740, 37]);
+  assert.equal(f.parseCalls, 2);
+});
+
+test('a CAD message without a captured rate never logs unconverted CAD as USD; manual risk is entered in USD', async () => {
+  const f = fixture();
+  f.setMessages([{ ...original, text: 'HAN187 CAD$1000 -110 ML', currencySnapshot: { conversionRate: null } }]);
+  await f.service.tick();
+  const [source] = (await f.service.list()).sources;
+  assert.match(source.error, /No CAD→USD rate/);
+  assert.match(JSON.parse(Object.values(f.data.receipts)[0].payload).text, /USD risk needs manual entry/);
+  assert.equal(Object.keys(f.data.bets).length, 0);
+  assert.equal(f.parseCalls, 0);
+  const manual = await f.service.addManual(source.id, { revision: source.revision });
+  const edited = await f.service.update(manual.id, { ...manual, risk: 740, odds: -110 });
+  assert.equal(edited.risk, 740);
+  assert.equal(edited.complete, true);
+});
+
+test('CAD-tagged incoming webhooks use a received rate snapshot and deduplicated retries keep it', async () => {
+  const { currencySnapshot } = require('./currency.cjs');
+  let rate = 0.74;
+  const f = fixture({ telegramService: { async getConfig() { return { configured: true, bot: { id: '1' } }; } },
+    extraction: { bets: [{ ...extraction.bets[0], risk: 1000 }], issues: [] },
+    currencyService: { async snapshot(text, at) { return currencySnapshot(text, { cadUsdRate: rate, revision: 2 }, at); } },
+    sendsService: { async findByBetIds() { return [{ betId: 'HAN187', context }]; } } });
+  f.setMessages([]);
+  const partner = { id: 'trevor', name: 'Trevor', telegramChannel: '-5550868176' };
+  const input = { submissionId: 'cad-fill', betId: 'HAN187', text: 'HAN187 ML CAD$1000 -110', partnerName: 'Trevor' };
+  await f.service.submitWebhook(partner, input);
+  rate = 0.8;
+  assert.equal((await f.service.submitWebhook(partner, input)).duplicate, true);
+  await f.service.tick();
+  const [bet] = (await f.service.list()).sources[0].bets;
+  assert.equal(bet.risk, 740);
+  assert.equal(bet.originalRisk, 1000);
+  assert.equal(bet.conversionRate, 0.74);
 });
 
 test('returns the full reply archive and classifies pending replies by their linked sport', async () => {
