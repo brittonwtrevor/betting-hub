@@ -332,7 +332,8 @@ function createHandler({ username, password, directory, requireHttps = true, upc
       }
     }
     const groupRoute = /^\/api\/send-groups(?:\/([a-zA-Z0-9-]{1,36}))?$/.exec(pathname);
-    const draftRoute = groupRoute || /^\/api\/send-drafts(?:\/([a-zA-Z0-9-]{1,36})(\/(?:send|schedule|cancel-schedule))?)?$/.exec(pathname);
+    const batchSchedule = pathname === '/api/send-drafts/schedule-batch';
+    const draftRoute = groupRoute || (batchSchedule ? [pathname, undefined, '/schedule-batch'] : /^\/api\/send-drafts(?:\/([a-zA-Z0-9-]{1,36})(\/(?:send|schedule|cancel-schedule))?)?$/.exec(pathname));
     if (draftRoute) {
       const id = draftRoute[1];
       const action = draftRoute[2];
@@ -350,7 +351,7 @@ function createHandler({ username, password, directory, requireHttps = true, upc
           const chunks = [];
           for await (const chunk of request) {
             size += Buffer.byteLength(chunk);
-            if (size > 98304) throw Object.assign(new Error('This draft is too large.'), { status: 413 });
+            if (size > (batchSchedule ? 2097152 : 98304)) throw Object.assign(new Error(batchSchedule ? 'This batch is too large. Select fewer bets.' : 'This draft is too large.'), { status: 413 });
             chunks.push(Buffer.from(chunk));
           }
           try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
@@ -364,6 +365,7 @@ function createHandler({ username, password, directory, requireHttps = true, upc
           return json(200, { removed: true });
         }
         if (!sendsService) throw Object.assign(new Error(), { code: 'DB_NOT_CONFIGURED' });
+        if (batchSchedule) return json(200, { drafts: await sendsService.scheduleBatch(body, telegramService) });
         if (sending) return json(200, { draft: await sendsService.send(id, body, telegramService) });
         if (action === '/schedule') return json(200, { draft: await sendsService.schedule(id, body, telegramService) });
         if (action === '/cancel-schedule') return json(200, { draft: await sendsService.cancelSchedule(id, body) });

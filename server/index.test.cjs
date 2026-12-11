@@ -229,11 +229,12 @@ test('send groups and schedule actions require authenticated same-site JSON and 
     },
     sendsService: {
       async schedule(id, body, telegram) { assert.equal(telegram, telegramService); calls.push(['schedule', id, body]); return { id }; },
+      async scheduleBatch(body, telegram) { assert.equal(telegram, telegramService); calls.push(['batch', body]); return [{ id: 'd1' }, { id: 'd2' }]; },
       async cancelSchedule(id, body) { calls.push(['cancel', id, body]); return { id }; },
     },
   });
   const options = { useHandler, authorization: auth, method: 'POST', headers: { 'content-type': 'application/json', 'x-betting-hub': 'sends' }, body: { revision: 2 } };
-  for (const url of ['/api/send-groups', '/api/send-drafts/d1/schedule', '/api/send-drafts/d1/cancel-schedule']) {
+  for (const url of ['/api/send-groups', '/api/send-drafts/d1/schedule', '/api/send-drafts/d1/cancel-schedule', '/api/send-drafts/schedule-batch']) {
     assert.equal((await request(url, { ...options, authorization: undefined })).status, 401);
     assert.equal((await request(url, { ...options, headers: {} })).status, 403);
     assert.equal((await request(url, { ...options, headers: { ...options.headers, 'sec-fetch-site': 'cross-site' } })).status, 403);
@@ -245,5 +246,11 @@ test('send groups and schedule actions require authenticated same-site JSON and 
     assert.equal((await request(url, { ...options, method })).status, 200);
   }
   assert.deepEqual(calls.map(call => call[0]), ['group', 'group', 'remove', 'schedule', 'cancel']);
+  const batchBody = { groupId: 'g1', groupRevision: 2, scheduledLocal: '2026-12-12T17:00', drafts: [{ id: 'd1', revision: 1 }, { id: 'd2', revision: 3 }] };
+  const batch = await request('/api/send-drafts/schedule-batch', { ...options, body: batchBody });
+  assert.equal(batch.status, 200);
+  assert.deepEqual(JSON.parse(batch.body), { drafts: [{ id: 'd1' }, { id: 'd2' }] });
+  assert.deepEqual(calls.at(-1), ['batch', batchBody]);
+  assert.equal((await request('/api/send-drafts/schedule-batch', { ...options, method: 'GET' })).status, 405);
   assert.equal((await request('/api/send-drafts/d1/schedule', { ...options, method: 'GET' })).status, 405);
 });

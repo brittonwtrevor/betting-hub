@@ -61,6 +61,138 @@ beforeEach(() => {
 });
 afterEach(() => { delete global.fetch; window.localStorage.clear(); });
 
+function batchFixtures() {
+  window.history.replaceState(null, '', '/#/bets');
+  const manual = { id: 'manual-1', betId: 'CHI145', manualText: 'Chiefs -3.5 at -110', game: { sport: 'other' },
+    markets: [], recipients: [], notes: '', revision: 1, createdAt: new Date().toISOString() };
+  const model = { id: 'model-1', betId: 'ALP145', game, markets: allMarkets(game).filter(market => market.id === 'a:ml').map(market => ({ ...market, playTo: '', line: '' })),
+    recipients: [], notes: '', revision: 2 };
+  const untouched = { ...manual, id: 'manual-2', betId: 'OTH123', manualText: 'Unselected bet -110' };
+  saved = [manual, model, untouched];
+  const group = { id: 'g1', name: 'Early', revision: 3, partnerIds: ['sam'] };
+  const fallback = fetch.getMockImplementation();
+  fetch.mockImplementation(async (url, options = {}) => {
+    if (url === '/api/send-groups') return response({ groups: [group] });
+    if (url === '/api/send-drafts/schedule-batch') {
+      if (failSave) return response({ message: 'Batch not scheduled: a bet changed. Refresh Sends.' }, false);
+      const body = JSON.parse(options.body);
+      const drafts = body.drafts.map(input => ({ ...saved.find(draft => draft.id === input.id), ...input, revision: input.revision + 1,
+        recipients: [{ id: 'sam', name: 'Sam', telegramChannel: '-100123' }],
+        schedules: [{ id: `s-${input.id}`, groupName: group.name, status: 'pending', scheduledAt: easternInstant(body.scheduledLocal),
+          snapshot: { ...input, recipients: [{ id: 'sam', name: 'Sam', telegramChannel: '-100123' }] } }],
+      }));
+      saved = saved.map(draft => drafts.find(item => item.id === draft.id) || draft);
+      return response({ drafts });
+    }
+    return fallback(url, options);
+  });
+  return { group, manual, model, untouched };
+}
+
+test('selects several bets and schedules their current edits together for a group and Eastern time', async () => {
+  const { untouched } = batchFixtures();
+  const user = userEvent.setup(); render(<App />);
+  const model = await screen.findByRole('article', { name: 'Alpha vs Bravo' });
+  const manual = screen.getAllByRole('article', { name: 'Manual bet' }).find(card => within(card).queryByLabelText('Bet ID CHI145'));
+  const bar = screen.getByRole('form', { name: 'Schedule selected bets' });
+  const submit = within(bar).getByRole('button', { name: 'Schedule selected bets' });
+  expect(submit).toBeDisabled();
+  fireEvent.change(within(manual).getByLabelText('Bet instructions'), { target: { value: 'Chiefs -3.5 at -105' } });
+  await user.type(within(model).getByLabelText('Play-to price for Alpha ML'), '-120');
+  await user.type(within(model).getByLabelText('Notes'), 'Include these edits');
+  await user.click(screen.getByRole('checkbox', { name: 'Select bet CHI145' }));
+  await user.click(screen.getByRole('checkbox', { name: 'Select bet ALP145' }));
+  expect(within(bar).getByText('2 bets selected')).toBeInTheDocument();
+  await user.selectOptions(within(bar).getByLabelText('Send group'), 'g1');
+  expect(submit).toBeDisabled();
+  fireEvent.change(within(bar).getByLabelText('Batch send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:00` } });
+  await user.click(submit);
+  expect(await screen.findByText(/2 bets scheduled for Early at/)).toBeInTheDocument();
+  expect(screen.getAllByRole('region', { name: 'Scheduled sends' })).toHaveLength(2);
+  expect(within(bar).getByText('0 bets selected')).toBeInTheDocument();
+  const calls = fetch.mock.calls.filter(([url]) => url === '/api/send-drafts/schedule-batch');
+  expect(calls).toHaveLength(1);
+  const input = JSON.parse(calls[0][1].body);
+  expect(input).toMatchObject({ groupId: 'g1', groupRevision: 3, scheduledLocal: `${relativeDay(1)}T17:00` });
+  expect(input.drafts).toHaveLength(2);
+  expect(input.drafts.find(draft => draft.id === 'manual-1')).toMatchObject({ manualText: 'Chiefs -3.5 at -105', revision: 1 });
+  expect(input.drafts.find(draft => draft.id === 'model-1')).toMatchObject({ notes: 'Include these edits', revision: 2, markets: [{ playTo: '-120' }] });
+  expect(saved.find(draft => draft.id === untouched.id)).toEqual(untouched);
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/send') || url.endsWith('/schedule'))).toBe(false);
+});
+
+test('a failed batch keeps selections and edits for retry; past times never reach the API', async () => {
+  batchFixtures(); failSave = true;
+  const user = userEvent.setup(); render(<App />);
+  await screen.findByRole('article', { name: 'Alpha vs Bravo' });
+  const bar = screen.getByRole('form', { name: 'Schedule selected bets' });
+  const submit = within(bar).getByRole('button', { name: 'Schedule selected bets' });
+  await user.click(screen.getByRole('checkbox', { name: 'Select bet CHI145' }));
+  const instructions = screen.getAllByLabelText('Bet instructions')[0];
+  fireEvent.change(instructions, { target: { value: 'Keep my edited bet -105' } });
+  await user.selectOptions(within(bar).getByLabelText('Send group'), 'g1');
+  fireEvent.change(within(bar).getByLabelText('Batch send at (Eastern time)'), { target: { value: `${relativeDay(-1)}T17:00` } });
+  fireEvent.submit(bar);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Choose a future send time');
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/schedule-batch'))).toHaveLength(0);
+  fireEvent.change(within(bar).getByLabelText('Batch send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:00` } });
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Batch not scheduled');
+  expect(screen.getByRole('checkbox', { name: 'Select bet CHI145' })).toBeChecked();
+  expect(instructions).toHaveValue('Keep my edited bet -105');
+  expect(saved.every(draft => !draft.schedules)).toBe(true);
+  failSave = false;
+  await user.click(submit);
+  expect(await screen.findByText(/1 bet scheduled for Early at/)).toBeInTheDocument();
+  expect(saved.find(draft => draft.id === 'manual-1').manualText).toBe('Keep my edited bet -105');
+});
+
+test('select all is scoped to visible bets and filtering removes hidden bets from the batch', async () => {
+  batchFixtures();
+  const user = userEvent.setup(); render(<App />);
+  await screen.findByRole('article', { name: 'Alpha vs Bravo' });
+  const bar = screen.getByRole('form', { name: 'Schedule selected bets' });
+  await user.click(within(bar).getByRole('checkbox', { name: 'Select all visible bets' }));
+  expect(within(bar).getByText('3 bets selected')).toBeInTheDocument();
+  await user.selectOptions(screen.getByRole('combobox', { name: 'Sport' }), 'lol');
+  expect(within(bar).getByText('1 bet selected')).toBeInTheDocument();
+  await user.selectOptions(within(bar).getByLabelText('Send group'), 'g1');
+  fireEvent.change(within(bar).getByLabelText('Batch send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:00` } });
+  fireEvent.change(screen.getByLabelText('Play-to price for Alpha ML'), { target: { value: '-110' } });
+  await user.click(within(bar).getByRole('button', { name: 'Schedule selected bets' }));
+  expect(await screen.findByText(/1 bet scheduled for Early at/)).toBeInTheDocument();
+  const input = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/schedule-batch'))[1].body);
+  expect(input.drafts.map(draft => draft.id)).toEqual(['model-1']);
+  await user.selectOptions(screen.getByRole('combobox', { name: 'Sport' }), 'all');
+  expect(screen.getByRole('checkbox', { name: 'Select bet CHI145' })).not.toBeChecked();
+});
+
+test('scheduling a batch locks card edits and prevents another submission until it finishes', async () => {
+  batchFixtures();
+  const fallback = fetch.getMockImplementation();
+  let finish;
+  fetch.mockImplementation(async (url, options) => {
+    if (url.endsWith('/schedule-batch')) await new Promise(resolve => { finish = resolve; });
+    return fallback(url, options);
+  });
+  const user = userEvent.setup(); render(<App />);
+  await screen.findByRole('article', { name: 'Alpha vs Bravo' });
+  const bar = screen.getByRole('form', { name: 'Schedule selected bets' });
+  await user.click(screen.getByRole('checkbox', { name: 'Select bet CHI145' }));
+  await user.selectOptions(within(bar).getByLabelText('Send group'), 'g1');
+  fireEvent.change(within(bar).getByLabelText('Batch send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:00` } });
+  await user.click(within(bar).getByRole('button', { name: 'Schedule selected bets' }));
+  const pending = within(bar).getByRole('button', { name: 'Scheduling…' });
+  expect(pending).toBeDisabled();
+  expect(screen.getByRole('checkbox', { name: 'Select bet CHI145' })).toBeDisabled();
+  expect(screen.getByLabelText('Play-to price for Alpha ML')).toBeDisabled();
+  await user.click(pending);
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/schedule-batch'))).toHaveLength(1);
+  finish();
+  expect(await screen.findByText(/1 bet scheduled for Early at/)).toBeInTheDocument();
+  expect(screen.getByRole('checkbox', { name: 'Select bet CHI145' })).toBeEnabled();
+});
+
 test('creates reusable groups, selects exactly their partners, queues different Eastern times, and cancels a send', async () => {
   window.history.replaceState(null, '', '/#/bets?tab=groups');
   saved = [{ id: 'draft-1', betId: 'CHI145', manualText: 'Chiefs -3.5 at -110', game: { sport: 'other' },

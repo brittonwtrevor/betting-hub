@@ -52,7 +52,7 @@ function ManualSendForm({ onCreate, onClose }) {
   </form>;
 }
 
-function SendCard({ draft, registeredPartners, partnersReady, groups, groupsReady, onSave, onSend, onSchedule, onCancelSchedule, onRemove }) {
+function SendCard({ draft, registeredPartners, partnersReady, groups, groupsReady, onSave, onSend, onSchedule, onCancelSchedule, onRemove, selected, onSelect, onEdit, onBusyChange }) {
   const [edited, setEdited] = useState(draft);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -61,7 +61,11 @@ function SendCard({ draft, registeredPartners, partnersReady, groups, groupsRead
   const [sending, setSending] = useState(false);
   const [scheduledLocal, setScheduledLocal] = useState('');
   const [groupId, setGroupId] = useState('');
-  useEffect(() => { setEdited(draft); setDirty(false); }, [draft]);
+  useEffect(() => { setEdited(draft); setDirty(false); onEdit(draft.id, null); }, [draft, onEdit]);
+  useEffect(() => {
+    onBusyChange(draft.id, busy);
+    return () => onBusyChange(draft.id, false);
+  }, [draft.id, busy, onBusyChange]);
   const identifies = (partner, id) => partner.id === id || partner.legacyIds?.includes(id);
   const partners = [...registeredPartners, ...edited.recipients.filter(partner => !registeredPartners.some(item => identifies(item, partner.id)))];
   const currentRecipients = () => edited.recipients.map(partner => registeredPartners.find(item => identifies(item, partner.id)) || partner);
@@ -70,7 +74,7 @@ function SendCard({ draft, registeredPartners, partnersReady, groups, groupsRead
   const matchup = manual ? 'Manual bet' : `${draft.game.team_a} vs ${draft.game.team_b}`;
   const details = manual ? `Created ${easternTime(draft.createdAt)}` : `${gameDescription(draft.game)} · ${easternTime(draft.game.begin_at)}`;
   const instructionsReady = !manual || Boolean(edited.manualText?.trim());
-  const change = next => { setEdited(next); setDirty(true); setSaved(''); };
+  const change = next => { setEdited(next); onEdit(draft.id, next); setDirty(true); setSaved(''); };
   const selectedGroup = groups.find(group => group.id === groupId && group.partnerIds.length === edited.recipients.length && group.partnerIds.every(id => edited.recipients.some(partner => partner.id === id)));
   function toggleRecipient(partner, checked) {
     setGroupId('');
@@ -115,8 +119,8 @@ function SendCard({ draft, registeredPartners, partnersReady, groups, groupsRead
     catch (failure) { setError(failure.message); }
     finally { setBusy(false); }
   }
-  return <article className="send-card" aria-label={matchup}>
-    <div className="send-card-header"><div><h2>{matchup}{draft.betId && <span className="send-bet-id" aria-label={`Bet ID ${draft.betId}`}>{draft.betId}</span>}</h2><p>{details}</p></div><button type="button" className="button button-secondary" disabled={busy} onClick={remove}>Remove card</button></div>
+  return <article className={`send-card${selected ? ' send-card-selected' : ''}`} aria-label={matchup}>
+    <div className="send-card-header"><label className="send-batch-select"><input type="checkbox" checked={selected} disabled={busy} aria-label={`Select bet ${draft.betId || matchup}`} onChange={event => onSelect(draft.id, event.target.checked)} /><span>Select bet</span></label><div className="send-card-title"><h2>{matchup}{draft.betId && <span className="send-bet-id" aria-label={`Bet ID ${draft.betId}`}>{draft.betId}</span>}</h2><p>{details}</p></div><button type="button" className="button button-secondary" disabled={busy} onClick={remove}>Remove card</button></div>
     <form onSubmit={save}>
       <div className="table-scroll"><table className={`data-table send-markets${manual ? ' manual-send-details' : ''}`} aria-label={manual ? 'Manual bet details' : `${matchup} markets`}>
         {!manual && <thead><tr><th>Market</th><th>Total / Line</th><th>Model fair</th><th>Play-to price (American)</th><th><span className="sr-only">Remove market</span></th></tr></thead>}
@@ -183,7 +187,7 @@ function SendCard({ draft, registeredPartners, partnersReady, groups, groupsRead
 export default function ActiveBetsPage({ tab = 'sends' }) {
   const partnerRegistry = usePartners(tab === 'sends' || tab === 'groups');
   const groupRegistry = useSendGroups(tab === 'sends' || tab === 'groups');
-  const { drafts, load, addManual, save, send, schedule, cancelSchedule, remove } = useSends();
+  const { drafts, load, addManual, save, send, schedule, scheduleBatch, cancelSchedule, remove } = useSends();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [sendSport, setSendSport] = useState('all');
@@ -191,6 +195,25 @@ export default function ActiveBetsPage({ tab = 'sends' }) {
   const [sendDates, setSendDates] = useState(null);
   const [confirmFilters, setConfirmFilters] = useState(null);
   const [manualOpen, setManualOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [batchGroupId, setBatchGroupId] = useState('');
+  const [batchTime, setBatchTime] = useState('');
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchError, setBatchError] = useState('');
+  const [batchNotice, setBatchNotice] = useState('');
+  const [busyIds, setBusyIds] = useState([]);
+  const edits = useRef(new Map());
+  const trackEdit = useCallback((id, edited) => {
+    if (edited) edits.current.set(id, edited);
+    else edits.current.delete(id);
+  }, []);
+  const trackBusy = useCallback((id, busy) => setBusyIds(current => busy
+    ? current.includes(id) ? current : [...current, id]
+    : current.includes(id) ? current.filter(value => value !== id) : current), []);
+  const selectBet = (id, selected) => {
+    setSelectedIds(current => selected ? [...new Set([...current, id])] : current.filter(value => value !== id));
+    setBatchNotice('');
+  };
   const refresh = useCallback(async () => {
     setLoading(true); setError('');
     try { await load(); } catch (failure) { setError(failure.message); }
@@ -223,7 +246,31 @@ export default function ActiveBetsPage({ tab = 'sends' }) {
       visible: (sendSport === 'all' || draftSport(draft) === sendSport) &&
         (!sendLeague || draft.game.league === sendLeague) && matchesBetDates(day, sendDates ?? defaults) };
   }).sort((a, b) => newestDateFirst(a.time, b.time)) : [];
-  return <>
+  const visibleIds = draftRows.filter(row => row.visible).map(row => row.draft.id);
+  const visibleKey = JSON.stringify(visibleIds);
+  useEffect(() => {
+    const visible = JSON.parse(visibleKey);
+    setSelectedIds(current => current.every(id => visible.includes(id)) ? current : current.filter(id => visible.includes(id)));
+  }, [visibleKey]);
+  const selectedDrafts = draftRows.filter(row => row.visible && selectedIds.includes(row.draft.id)).map(row => row.draft);
+  const batchGroup = groupRegistry.groups.find(group => group.id === batchGroupId);
+  const batchReady = !loading && !partnerRegistry.loading && !partnerRegistry.error && !groupRegistry.loading && !groupRegistry.error && !busyIds.length && !manualOpen;
+  async function queueBatch(event) {
+    event.preventDefault();
+    setBatchError(''); setBatchNotice('');
+    try {
+      if (!selectedDrafts.length || selectedDrafts.length > 100) throw new Error('Select between 1 and 100 bets to schedule.');
+      if (!batchGroup) throw new Error('Choose a send group for this batch.');
+      if (Date.parse(easternInstant(batchTime)) <= Date.now()) throw new Error('Choose a future send time in Eastern time.');
+      setBatchBusy(true);
+      await scheduleBatch(selectedDrafts.map(draft => edits.current.get(draft.id) || draft), batchTime, batchGroup);
+      setBatchNotice(`${selectedDrafts.length} ${selectedDrafts.length === 1 ? 'bet' : 'bets'} scheduled for ${batchGroup.name} at ${easternTime(easternInstant(batchTime))}.`);
+      setSelectedIds([]);
+      setBatchTime('');
+    } catch (failure) { setBatchError(failure.message); }
+    finally { setBatchBusy(false); }
+  }
+  return <fieldset className="sends-page-controls" disabled={batchBusy}>
     <div className="sends-toolbar"><div className="segments" role="tablist" aria-label="Active Bets">{Object.keys(tabs).map(value => <button key={value} type="button" className={`segment${tab === value ? ' active' : ''}`} role="tab" aria-selected={tab === value} aria-controls={`${value}-panel`} id={`${value}-tab`} onClick={() => { window.location.hash = value === 'sends' ? '/bets' : `/bets?tab=${value}`; }}>{tabs[value]}</button>)}</div>{tab === 'sends' && <div className="sends-toolbar-actions">
       <BetFilters sport={sendSport} onSportChange={changeSendSport} league={sendLeague} onLeagueChange={setSendLeague}
         leagueOptions={leagueOptions} dates={sendDates} onDatesChange={setSendDates}
@@ -243,12 +290,35 @@ export default function ActiveBetsPage({ tab = 'sends' }) {
       {partnerRegistry.error && <p role="alert" className="sends-error">{partnerRegistry.error} Refresh Sends to reload partner destinations.</p>}
       {groupRegistry.error && <p role="alert" className="sends-error">{groupRegistry.error} You can still select individual partners.</p>}
       {manualOpen && <ManualSendForm onCreate={createManual} onClose={() => setManualOpen(false)} />}
+      {!loading && !!visibleIds.length && <form className="send-batch-bar" aria-label="Schedule selected bets" onSubmit={queueBatch}>
+        <div className="send-batch-actions">
+          <label className="send-batch-select"><input type="checkbox" aria-label="Select all visible bets" checked={!!visibleIds.length && selectedDrafts.length === visibleIds.length}
+            disabled={!batchReady} onChange={event => { setSelectedIds(event.target.checked ? visibleIds : []); setBatchNotice(''); }} /><span>Select all visible bets</span></label>
+          <strong>{selectedDrafts.length} {selectedDrafts.length === 1 ? 'bet' : 'bets'} selected</strong>
+          {!!selectedDrafts.length && <button type="button" className="button button-secondary" onClick={() => setSelectedIds([])}>Clear selection</button>}
+        </div>
+        <div className="send-batch-fields">
+          <label>Send group<select value={batchGroupId} disabled={!batchReady} onChange={event => setBatchGroupId(event.target.value)} required>
+            <option value="">Choose a group</option>
+            {groupRegistry.groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+          </select></label>
+          <label>Batch send at (Eastern time)<input type="datetime-local" min={easternInput()} value={batchTime} disabled={!batchReady} required onChange={event => setBatchTime(event.target.value)} /></label>
+          <button type="submit" className="button button-primary" disabled={batchBusy || !batchReady || !selectedDrafts.length || selectedDrafts.length > 100 || !batchGroup || !batchTime}>
+            {batchBusy ? 'Scheduling…' : 'Schedule selected bets'}
+          </button>
+          <a href="#/bets?tab=groups">Manage send groups</a>
+        </div>
+        <p>Schedule up to 100 bets for one group at the same Eastern time (EST / EDT). Current card edits are included. Each bet keeps its own Bet ID and message.</p>
+        {batchGroup && <p>Recipients: {batchGroup.partnerIds.map(id => partnerRegistry.partners.find(partner => partner.id === id)?.name || 'Unavailable partner').join(', ')}</p>}
+      </form>}
+      {batchError && <p role="alert" className="sends-error">{batchError}</p>}
+      {batchNotice && <p role="status" className="send-batch-notice">{batchNotice}</p>}
       {loading ? <p role="status">Loading Sends…</p> : <>
-        {draftRows.map(({ draft, visible }) => <div key={draft.id} hidden={!visible}><SendCard draft={draft} registeredPartners={partnerRegistry.partners} partnersReady={!partnerRegistry.loading && !partnerRegistry.error} groups={groupRegistry.groups} groupsReady={!groupRegistry.loading && !groupRegistry.error} onSave={save} onSend={send} onSchedule={schedule} onCancelSchedule={cancelSchedule} onRemove={remove} /></div>)}
+        {draftRows.map(({ draft, visible }) => <div key={draft.id} hidden={!visible}><SendCard draft={draft} registeredPartners={partnerRegistry.partners} partnersReady={!partnerRegistry.loading && !partnerRegistry.error} groups={groupRegistry.groups} groupsReady={!groupRegistry.loading && !groupRegistry.error} onSave={save} onSend={send} onSchedule={schedule} onCancelSchedule={cancelSchedule} onRemove={remove} selected={selectedIds.includes(draft.id)} onSelect={selectBet} onEdit={trackEdit} onBusyChange={trackBusy} /></div>)}
         {!error && !draftRows.some(row => row.visible) && <Panel><EmptyState icon="inbox"
           title={draftRows.length ? 'No Sends match your filters' : 'No Sends drafts yet'}
           description={draftRows.length ? 'Change the sport, league, or date range to see more Sends.' : 'Add a manual bet or select markets from a sports dashboard.'} /></Panel>}
       </>}
     </div>}
-  </>;
+  </fieldset>;
 }

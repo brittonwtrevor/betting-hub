@@ -49,6 +49,18 @@ export function SendsProvider({ children }) {
     const data = await request(`/${encodeURIComponent(draft.id)}/schedule`, 'POST', { ...draftInput(draft), scheduledLocal, groupId: group?.id, groupRevision: group?.revision });
     return replace(data.draft);
   }, [replace]);
+  const scheduleBatch = useCallback(async (selected, scheduledLocal, group) => {
+    const data = await request('/schedule-batch', 'POST', {
+      drafts: selected.map(draft => ({ id: draft.id, ...draftInput(draft) })),
+      scheduledLocal, groupId: group.id, groupRevision: group.revision,
+    });
+    if (!Array.isArray(data.drafts) || data.drafts.length !== selected.length ||
+      selected.some(draft => !data.drafts.some(item => item?.id === draft.id && Array.isArray(item.markets)))) {
+      throw new Error('The batch response could not be read. Refresh Sends to check scheduled sends before retrying.');
+    }
+    setDrafts(current => current.map(draft => data.drafts.find(item => item.id === draft.id) || draft));
+    return data.drafts;
+  }, []);
   const cancelSchedule = useCallback(async (draft, scheduleId) => {
     const data = await request(`/${encodeURIComponent(draft.id)}/cancel-schedule`, 'POST', { revision: draft.revision, scheduleId });
     return replace(data.draft);
@@ -57,7 +69,7 @@ export function SendsProvider({ children }) {
     await request(`/${encodeURIComponent(draft.id)}`, 'DELETE', { revision: draft.revision });
     setDrafts(current => current.filter(item => item.id !== draft.id));
   }, []);
-  return <SendsContext.Provider value={{ drafts, openGame, load, addManual, save, send, schedule, cancelSchedule, remove }}>
+  return <SendsContext.Provider value={{ drafts, openGame, load, addManual, save, send, schedule, scheduleBatch, cancelSchedule, remove }}>
     {notice && <div className="sends-notice" role="status">{notice}<a href="#/bets">View Sends →</a><button type="button" aria-label="Dismiss Sends notice" onClick={() => setNotice('')}>×</button></div>}
     {children}
     {game && <MarketPicker game={game} onClose={closeGame} onAdd={add} />}

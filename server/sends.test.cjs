@@ -75,6 +75,95 @@ function scheduledSetup() {
   return { db, options, partners, groups, sent, telegram, service: createSendsService(options), at(value) { time = new Date(value); } };
 }
 
+test('batch scheduling freezes all selected bets for one group and time and delivers after restart', async () => {
+  const setup = scheduledSetup(); const { service, telegram } = setup;
+  const manual = await service.add({ manualText: 'Chiefs -3.5 at -110' });
+  const model = await service.add({ game, marketIds: ['a:ml'] });
+  const untouched = await service.add({ manualText: 'Leave this bet alone' });
+  const input = { groupId: 'early', scheduledLocal: '2026-12-11T17:00', drafts: [
+    { ...manual, manualText: 'Chiefs -3.5 at -105', notes: 'Manual edit' },
+    { ...model, markets: model.markets.map(market => ({ ...market, playTo: '-120' })), notes: 'Model edit' },
+  ] };
+  const drafts = await service.scheduleBatch(input, telegram);
+  assert.equal(drafts.length, 2);
+  assert.equal(new Set(drafts.map(draft => draft.schedules[0].batchId)).size, 1);
+  assert.ok(drafts[0].schedules[0].batchId);
+  for (const draft of drafts) {
+    assert.equal(draft.revision, 2);
+    assert.equal(draft.schedules[0].scheduledAt, '2026-12-11T22:00:00.000Z');
+    assert.deepEqual(draft.schedules[0].snapshot.recipients.map(partner => partner.id), ['sam']);
+  }
+  assert.equal((await service.list()).find(draft => draft.id === untouched.id).revision, 1);
+  assert.equal(setup.sent.length, 0);
+  const queuedManual = drafts.find(draft => draft.id === manual.id);
+  await service.update(manual.id, { ...queuedManual, manualText: 'Changed after scheduling' });
+  setup.groups[0].partnerIds = ['alex'];
+  const restarted = createSendsService(setup.options);
+  setup.at('2026-12-11T21:59:59Z'); await restarted.processDue(telegram);
+  assert.equal(setup.sent.length, 0);
+  setup.at('2026-12-11T22:00:00Z'); await restarted.processDue(telegram); await restarted.processDue(telegram);
+  assert.equal(setup.sent.length, 2);
+  assert.ok(setup.sent.every(message => message.chatId === '-100123'));
+  assert.ok(setup.sent.some(message => message.text.includes('Chiefs -3.5 at -105')));
+  assert.ok(setup.sent.some(message => message.text.includes('Alpha ML · Play to -120')));
+  assert.ok(setup.sent.every(message => !message.text.includes('Changed after scheduling')));
+  for (const draft of (await service.list()).filter(draft => draft.id !== untouched.id)) assert.equal(draft.schedules[0].status, 'sent');
+});
+
+test('a bad selection, stale bet, incomplete bet, duplicate schedule, or changed group queues none of a batch', async () => {
+  const setup = scheduledSetup(); const { service, telegram } = setup;
+  setup.groups[0].revision = 1;
+  const first = await service.add({ manualText: 'First bet -110' });
+  const second = await service.add({ game, marketIds: ['a:ml'] });
+  const complete = { ...second, markets: second.markets.map(market => ({ ...market, playTo: '-110' })) };
+  const input = { groupId: 'early', groupRevision: 1, scheduledLocal: '2026-12-11T17:00', drafts: [first, complete] };
+  const before = await service.list();
+  for (const override of [
+    { drafts: [] }, { drafts: [first, first] }, { drafts: Array(101).fill(first) }, { drafts: [null] },
+    { groupId: '' }, { groupId: 'missing' }, { groupRevision: 0 },
+    { scheduledLocal: '2026-12-11T14:00' }, { drafts: [first, second] },
+    { drafts: [first, { ...complete, revision: 0 }] }, { drafts: [first, { ...complete, id: 'missing' }] },
+  ]) {
+    await assert.rejects(service.scheduleBatch({ ...input, ...override }, telegram), error => [400, 404, 409].includes(error.status));
+    assert.deepEqual(await service.list(), before);
+  }
+  await assert.rejects(service.scheduleBatch(input, null), /Configure the Telegram bot/);
+  const scheduledSecond = await service.schedule(second.id, { ...complete, ...input }, telegram);
+  const beforeDuplicate = await service.list();
+  await assert.rejects(service.scheduleBatch({ ...input, drafts: [first, scheduledSecond] }, telegram), /already scheduled/);
+  assert.deepEqual(await service.list(), beforeDuplicate);
+  const scheduled = await service.scheduleBatch({ ...input, scheduledLocal: '2026-12-11T17:30', drafts: [first, scheduledSecond] }, telegram);
+  assert.equal(scheduled.length, 2);
+  assert.equal(setup.sent.length, 0);
+});
+
+test('a database write failure rolls back every schedule in the batch', async () => {
+  const setup = scheduledSetup(); const { service, telegram, db } = setup;
+  const first = await service.add({ manualText: 'First bet -110' });
+  const second = await service.add({ manualText: 'Second bet -110' });
+  const before = await service.list();
+  const originalConnection = db.pool.getConnection;
+  let writes = 0, rolledBack = false, released = false;
+  db.pool.getConnection = async () => {
+    const connection = await originalConnection();
+    const snapshot = [...db.rows.entries()].map(([key, value]) => [key, { ...value }]);
+    return { ...connection,
+      async execute(sql, params) {
+        if (sql.startsWith('UPDATE') && ++writes === 2) throw new Error('Database write failed');
+        return connection.execute(sql, params);
+      },
+      async rollback() { rolledBack = true; db.rows.clear(); for (const [key, value] of snapshot) db.rows.set(key, value); },
+      release() { released = true; },
+    };
+  };
+  await assert.rejects(service.scheduleBatch({ groupId: 'early', scheduledLocal: '2026-12-11T17:00', drafts: [first, second] }, telegram), /Database write failed/);
+  assert.equal(writes, 2);
+  assert.equal(rolledBack, true);
+  assert.equal(released, true);
+  assert.deepEqual(await service.list(), before);
+  assert.equal(setup.sent.length, 0);
+});
+
 test('two groups send at separate Eastern times after restart and retain frozen content and reply attribution', async () => {
   const setup = scheduledSetup(); const { telegram, service, sent, groups } = setup;
   let draft = await service.add({ manualText: 'Original bet -110' });

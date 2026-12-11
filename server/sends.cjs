@@ -179,6 +179,48 @@ function createSendsService({ env = process.env, createPool, partnersService, se
     }
     return [...new Map(resolved.map(partner => [partner.id, partner])).values()];
   }
+  async function scheduleOptions(input, telegram) {
+    if (!telegram) throw invalid('Configure the Telegram bot in DigitalOcean runtime settings first.');
+    let scheduledAt;
+    try { scheduledAt = easternInstant(input?.scheduledLocal); } catch (error) { throw invalid(error.message); }
+    if (Date.parse(scheduledAt) <= now().getTime()) throw invalid('Choose a future send time in Eastern time.');
+    const group = input.groupId ? (await sendGroupsService.list()).find(item => item.id === input.groupId) : null;
+    if (input.groupId && !group) throw invalid('This send group no longer exists. Refresh Send Groups.');
+    if (group && input.groupRevision !== undefined && group.revision !== input.groupRevision) throw Object.assign(new Error('This group changed. Refresh Sends before scheduling.'), { status: 409 });
+    let recipients = input.recipients;
+    if (group) {
+      const partners = await partnersService.list();
+      recipients = group.partnerIds.map(partnerId => {
+        const partner = partners.find(item => item.id === partnerId);
+        if (!partner) throw invalid('A partner in this group no longer exists. Update the group before scheduling.');
+        return partner;
+      });
+    }
+    // Validate editable fields before resolving destinations from central records.
+    if (!Array.isArray(recipients) || recipients.length > 100) throw invalid('Invalid partners.');
+    recipients = await resolveRecipients(recipients);
+    return { scheduledAt, group, recipients };
+  }
+  async function prepareSchedule(connection, id, input, { scheduledAt, group, recipients }, batchId) {
+    const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
+    if (!row) throw Object.assign(new Error('This draft no longer exists. Refresh Sends.'), { status: 404 });
+    if (input.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before scheduling.'), { status: 409 });
+    const current = await identify(connection, decode(row));
+    requireIdle(current);
+    const next = editDraft(current, { ...input, recipients });
+    telegramText(next);
+    const schedules = [...(current.schedules || [])];
+    if (schedules.length >= 100) throw invalid('This card already has 100 scheduled sends. Create a new card.');
+    if (schedules.some(item => item.status === 'pending' && item.scheduledAt === scheduledAt &&
+      JSON.stringify(item.snapshot.recipients.map(partner => partner.id).sort()) === JSON.stringify(recipients.map(partner => partner.id).sort()))) {
+      throw Object.assign(new Error('This selection is already scheduled for that time.'), { status: 409 });
+    }
+    schedules.push({ id: makeId(), ...(batchId ? { batchId } : {}), groupId: group?.id || null, groupName: group?.name || 'Selected partners',
+      scheduledAt, status: 'pending', createdAt: now().toISOString(),
+      snapshot: { markets: next.markets, manualText: next.manualText, notes: next.notes, recipients: next.recipients } });
+    const draft = { ...next, schedules, updatedAt: now().toISOString(), revision: row.revision + 1 };
+    return draft;
+  }
   const service = {
     async findByBetIds(ids) {
       if (!ids.length) return [];
@@ -254,45 +296,36 @@ function createSendsService({ env = process.env, createPool, partnersService, se
       });
     },
     async schedule(id, input, telegram) {
-      if (!telegram) throw invalid('Configure the Telegram bot in DigitalOcean runtime settings first.');
-      let scheduledAt;
-      try { scheduledAt = easternInstant(input?.scheduledLocal); } catch (error) { throw invalid(error.message); }
-      if (Date.parse(scheduledAt) <= now().getTime()) throw invalid('Choose a future send time in Eastern time.');
-      const group = input.groupId ? (await sendGroupsService.list()).find(item => item.id === input.groupId) : null;
-      if (input.groupId && !group) throw invalid('This send group no longer exists. Refresh Send Groups.');
-      if (group && input.groupRevision !== undefined && group.revision !== input.groupRevision) throw Object.assign(new Error('This group changed. Refresh Sends before scheduling.'), { status: 409 });
-      let recipients = input.recipients;
-      if (group) {
-        const partners = await partnersService.list();
-        recipients = group.partnerIds.map(partnerId => {
-          const partner = partners.find(item => item.id === partnerId);
-          if (!partner) throw invalid('A partner in this group no longer exists. Update the group before scheduling.');
-          return partner;
-        });
-      }
-      // Validate editable fields before resolving destinations from central records.
-      if (!Array.isArray(recipients) || recipients.length > 100) throw invalid('Invalid partners.');
-      recipients = await resolveRecipients(recipients);
+      const options = await scheduleOptions(input, telegram);
       return transaction(async connection => {
-        const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
-        if (!row) throw Object.assign(new Error('This draft no longer exists. Refresh Sends.'), { status: 404 });
-        if (input.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before scheduling.'), { status: 409 });
-        const current = await identify(connection, decode(row));
-        requireIdle(current);
-        const next = editDraft(current, { ...input, recipients });
-        telegramText(next);
-        const schedules = [...(current.schedules || [])];
-        if (schedules.length >= 100) throw invalid('This card already has 100 scheduled sends. Create a new card.');
-        if (schedules.some(item => item.status === 'pending' && item.scheduledAt === scheduledAt &&
-          JSON.stringify(item.snapshot.recipients.map(partner => partner.id).sort()) === JSON.stringify(recipients.map(partner => partner.id).sort()))) {
-          throw Object.assign(new Error('This selection is already scheduled for that time.'), { status: 409 });
-        }
-        schedules.push({ id: makeId(), groupId: group?.id || null, groupName: group?.name || 'Selected partners',
-          scheduledAt, status: 'pending', createdAt: now().toISOString(),
-          snapshot: { markets: next.markets, manualText: next.manualText, notes: next.notes, recipients: next.recipients } });
-        const draft = { ...next, schedules, updatedAt: now().toISOString(), revision: row.revision + 1 };
+        const draft = await prepareSchedule(connection, id, input, options);
         await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), id]);
         return draft;
+      });
+    },
+    async scheduleBatch(input, telegram) {
+      if (!Array.isArray(input?.drafts) || !input.drafts.length || input.drafts.length > 100 ||
+        input.drafts.some(draft => !draft || typeof draft.id !== 'string' || !draft.id || draft.id.length > 36) ||
+        new Set(input.drafts.map(draft => draft.id)).size !== input.drafts.length) {
+        throw invalid('Select between 1 and 100 different bets to schedule.');
+      }
+      if (!input.groupId) throw invalid('Choose a send group for this batch.');
+      const options = await scheduleOptions(input, telegram);
+      const batchId = makeId();
+      return transaction(async connection => {
+        const drafts = [];
+        // Lock cards in a consistent order and validate every snapshot before saving any schedule.
+        for (const inputDraft of [...input.drafts].sort((a, b) => a.id.localeCompare(b.id))) {
+          try { drafts.push(await prepareSchedule(connection, inputDraft.id, inputDraft, options, batchId)); }
+          catch (error) {
+            if ([400, 404, 409].includes(error.status)) error.message = `Batch not scheduled (selected bet ${input.drafts.indexOf(inputDraft) + 1}): ${error.message}`;
+            throw error;
+          }
+        }
+        for (const draft of drafts) {
+          await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), draft.id]);
+        }
+        return drafts;
       });
     },
     async cancelSchedule(id, input) {
