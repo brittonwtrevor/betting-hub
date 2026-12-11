@@ -23,7 +23,7 @@ const contentTypes = {
 
 const digest = value => createHash('sha256').update(value).digest();
 
-function createHandler({ username, password, directory, requireHttps = true, upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService }) {
+function createHandler({ username, password, directory, requireHttps = true, upcomingGamesService, hockeyGamesService, sendsService, sendGroupsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService }) {
   if (!username || !password || username.includes(':') || /[\r\n]/.test(username)) {
     throw new Error('Set APP_AUTH_USERNAME and APP_AUTH_PASSWORD before starting Betting Hub.');
   }
@@ -331,11 +331,13 @@ function createHandler({ username, password, directory, requireHttps = true, upc
         return json(error.code === 'DB_NOT_CONFIGURED' ? 503 : 502, { message: 'Unable to load or save Confirms. Please try again.' });
       }
     }
-    const draftRoute = /^\/api\/send-drafts(?:\/([a-zA-Z0-9-]{1,36})(\/send)?)?$/.exec(pathname);
+    const groupRoute = /^\/api\/send-groups(?:\/([a-zA-Z0-9-]{1,36}))?$/.exec(pathname);
+    const draftRoute = groupRoute || /^\/api\/send-drafts(?:\/([a-zA-Z0-9-]{1,36})(\/(?:send|schedule|cancel-schedule))?)?$/.exec(pathname);
     if (draftRoute) {
       const id = draftRoute[1];
-      const sending = !!draftRoute[2];
-      const allowed = sending ? ['POST'] : id ? ['PATCH', 'DELETE'] : ['GET', 'HEAD', 'POST'];
+      const action = draftRoute[2];
+      const sending = action === '/send';
+      const allowed = action ? ['POST'] : id ? ['PATCH', 'DELETE'] : ['GET', 'HEAD', 'POST'];
       if (!allowed.includes(request.method)) return reply(response, 405, 'Method not allowed.\n', { Allow: allowed.join(', ') });
       const json = (status, value) => reply(response, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8' }, head);
       try {
@@ -354,8 +356,17 @@ function createHandler({ username, password, directory, requireHttps = true, upc
           try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
           catch { throw Object.assign(new Error('Invalid draft JSON.'), { status: 400 }); }
         }
+        if (groupRoute) {
+          if (!sendGroupsService) throw Object.assign(new Error(), { code: 'DB_NOT_CONFIGURED' });
+          if (request.method === 'GET' || head) return json(200, { groups: await sendGroupsService.list() });
+          if (request.method !== 'DELETE') return json(200, { group: await sendGroupsService.save(id, body) });
+          await sendGroupsService.remove(id, body);
+          return json(200, { removed: true });
+        }
         if (!sendsService) throw Object.assign(new Error(), { code: 'DB_NOT_CONFIGURED' });
         if (sending) return json(200, { draft: await sendsService.send(id, body, telegramService) });
+        if (action === '/schedule') return json(200, { draft: await sendsService.schedule(id, body, telegramService) });
+        if (action === '/cancel-schedule') return json(200, { draft: await sendsService.cancelSchedule(id, body) });
         if (request.method === 'GET' || head) return json(200, { drafts: await sendsService.list() });
         if (request.method === 'POST') return json(200, { draft: await sendsService.add(body) });
         if (request.method === 'PATCH') return json(200, { draft: await sendsService.update(id, body) });
@@ -445,9 +456,11 @@ if (require.main === module) {
     const feedHealthService = require('./feed-health.cjs').createFeedHealthService();
     const hockeyGamesService = require('./hockey.cjs').createHockeyGamesService();
     const partnersService = require('./partners.cjs').createPartnersService();
-    const sendsService = require('./sends.cjs').createSendsService({ partnersService });
+    const sendGroupsService = require('./send-groups.cjs').createSendGroupsService({ partnersService });
+    const sendsService = require('./sends.cjs').createSendsService({ partnersService, sendGroupsService });
     const projectTasksService = require('./project-tasks.cjs').createProjectTasksService();
     const telegramService = require('./telegram.cjs').createTelegramService();
+    const sendScheduler = require('./send-scheduler.cjs').createSendScheduler({ sendsService, telegramService });
     const currencyService = require('./currency.cjs').createCurrencyService();
     const partnerMessagesService = require('./partner-messages.cjs').createPartnerMessagesService({ partnersService, telegramService });
     const telegramReceiver = require('./telegram-receiver.cjs').createTelegramReceiver({ telegramService, sendsService, currencyService });
@@ -458,7 +471,7 @@ if (require.main === module) {
       password: process.env.APP_AUTH_PASSWORD,
       directory: path.join(__dirname, '..', development ? 'public' : '_static'),
       requireHttps: !development && process.env.APP_ALLOW_HTTP !== 'true',
-      upcomingGamesService, hockeyGamesService, sendsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService,
+      upcomingGamesService, hockeyGamesService, sendsService, sendGroupsService, telegramService, telegramReceiver, confirmsService, partnersService, partnerMessagesService, feedHealthService, projectTasksService, lukeOriginatorService, currencyService,
     });
     const port = Number(process.env.PORT || 8080);
     const server = http.createServer(handler).listen(port, development ? '127.0.0.1' : '0.0.0.0', () => {
@@ -466,9 +479,12 @@ if (require.main === module) {
       telegramReceiver.start();
       confirmsService.start();
       partnerMessagesService.start();
+      sendScheduler.start();
     });
     async function shutdown() {
       server.close();
+      await sendScheduler.close();
+      await sendGroupsService.close();
       await partnerMessagesService.close();
       await confirmsService.close();
       await telegramReceiver.close();

@@ -55,6 +55,125 @@ function database() {
   return { pool, rows, reservations, get schemaCount() { return schemaCount; } };
 }
 
+test('Eastern scheduling handles winter, summer, invalid dates, and daylight saving transitions', () => {
+  const { easternInstant } = require('../src/features/bets/scheduleTime');
+  assert.equal(easternInstant('2026-12-11T17:00'), '2026-12-11T22:00:00.000Z');
+  assert.equal(easternInstant('2026-07-11T17:30'), '2026-07-11T21:30:00.000Z');
+  for (const value of ['2026-03-08T02:30', '2026-02-30T17:00', '2026-12-11T25:00', '']) assert.throws(() => easternInstant(value));
+  assert.throws(() => easternInstant('2026-11-01T01:30'), /twice/);
+});
+
+function scheduledSetup() {
+  const db = database(); let id = 0;
+  let time = new Date('2026-12-11T20:00:00Z');
+  const partners = [{ id: 'sam', name: 'Sam', telegramChannel: '-100123' }, { id: 'alex', name: 'Alex', telegramChannel: '-100456' }];
+  const groups = [{ id: 'early', name: 'Early', partnerIds: ['sam'] }, { id: 'late', name: 'Late', partnerIds: ['alex'] }];
+  const sent = [];
+  const telegram = { async sendMessage(message) { sent.push(message); return { message: { messageId: sent.length, chatId: message.chatId } }; } };
+  const options = { env, createPool: () => db.pool, makeId: () => `id-${++id}`, now: () => time,
+    partnersService: { list: async () => partners }, sendGroupsService: { list: async () => groups } };
+  return { db, options, partners, groups, sent, telegram, service: createSendsService(options), at(value) { time = new Date(value); } };
+}
+
+test('two groups send at separate Eastern times after restart and retain frozen content and reply attribution', async () => {
+  const setup = scheduledSetup(); const { telegram, service, sent, groups } = setup;
+  let draft = await service.add({ manualText: 'Original bet -110' });
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'late', scheduledLocal: '2026-12-11T17:30' }, telegram);
+  assert.equal(draft.schedules.length, 2);
+  draft = await service.update(draft.id, { ...draft, manualText: 'Changed later -105', notes: 'Unscheduled note' });
+  groups[0].partnerIds = ['alex']; // Later group edits cannot redirect the queue.
+  const restarted = createSendsService(setup.options);
+  setup.at('2026-12-11T21:59:59Z'); await restarted.processDue(telegram); assert.equal(sent.length, 0);
+  setup.at('2026-12-11T22:00:00Z'); await restarted.processDue(telegram);
+  assert.equal(sent.length, 1); assert.equal(sent[0].chatId, '-100123'); assert.match(sent[0].text, /Original bet/);
+  assert.doesNotMatch(sent[0].text, /Changed later|Unscheduled note/);
+  setup.at('2026-12-11T22:30:00Z'); await restarted.processDue(telegram); await restarted.processDue(telegram);
+  assert.equal(sent.length, 2); assert.equal(sent[1].chatId, '-100456');
+  const [saved] = await restarted.list();
+  assert.deepEqual(saved.schedules.map(item => item.status), ['sent', 'sent']);
+  assert.equal(saved.manualText, 'Changed later -105');
+  const [context] = await restarted.findByBetIds([draft.betId]);
+  assert.deepEqual(new Set(context.context.recipients.map(partner => partner.id)), new Set(['sam', 'alex']));
+});
+
+test('scheduled market snapshots still send when their markets are removed from the editable card', async () => {
+  const setup = scheduledSetup(); const { service, telegram } = setup;
+  let draft = await service.add({ game, marketIds: ['a:ml', 'b:map:1'] });
+  draft = await service.schedule(draft.id, { ...draft, markets: draft.markets.map(market => ({ ...market, playTo: '-110' })), groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  await service.update(draft.id, { ...draft, markets: [draft.markets[1]] });
+  setup.at('2026-12-11T22:00:00Z'); await service.processDue(telegram);
+  assert.match(setup.sent[0].text, /Alpha ML/);
+  assert.equal((await service.list())[0].markets.length, 1);
+});
+
+test('scheduling rejects stale/past/incomplete sends, prevents deletion and duplicates, and cancellation survives restart', async () => {
+  const setup = scheduledSetup(); const { service, telegram } = setup;
+  const original = await service.add({ manualText: 'Bet -110' });
+  for (const input of [{ ...original, scheduledLocal: '2026-12-11T14:00', groupId: 'early' },
+    { ...original, scheduledLocal: '2026-12-11T17:00' },
+    { ...original, scheduledLocal: '2026-12-11T17:00', groupId: 'missing' }]) await assert.rejects(service.schedule(original.id, input, telegram), { status: 400 });
+  let draft = await service.schedule(original.id, { ...original, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  await assert.rejects(service.schedule(original.id, { ...original, groupId: 'late', scheduledLocal: '2026-12-11T17:30' }, telegram), { status: 409 });
+  await assert.rejects(service.schedule(draft.id, { ...draft, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram), /already scheduled/);
+  await assert.rejects(service.remove(draft.id, draft.revision), /Cancel pending/);
+  await assert.rejects(service.cancelSchedule(draft.id, { revision: 1, scheduleId: draft.schedules[0].id }), { status: 409 });
+  draft = await service.cancelSchedule(draft.id, { revision: draft.revision, scheduleId: draft.schedules[0].id });
+  setup.at('2026-12-12T00:00:00Z'); await createSendsService(setup.options).processDue(telegram);
+  assert.equal(setup.sent.length, 0);
+  await service.remove(draft.id, draft.revision);
+});
+
+test('scheduled failures are visible and overlapping groups skip confirmed or uncertain deliveries', async () => {
+  const setup = scheduledSetup(); const { service } = setup;
+  setup.groups[1].partnerIds = ['sam', 'alex'];
+  let calls = 0;
+  const telegram = { async sendMessage() { calls++; throw Object.assign(new Error('Timed out'), { deliveryUncertain: true }); } };
+  let draft = await service.add({ manualText: 'Bet -110' });
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  await service.schedule(draft.id, { ...draft, groupId: 'late', scheduledLocal: '2026-12-11T17:30' }, telegram);
+  setup.at('2026-12-11T22:00:00Z'); await service.processDue(telegram);
+  assert.equal((await service.list())[0].schedules[0].status, 'uncertain');
+  setup.at('2026-12-11T22:30:00Z'); await service.processDue(telegram);
+  assert.equal(calls, 2); // Sam is never retried by the later overlapping group.
+  assert.equal((await service.list())[0].schedules[1].status, 'uncertain');
+});
+
+test('interrupted reservations recover conservatively and allow later groups to send', async () => {
+  const setup = scheduledSetup(); const { service, telegram } = setup;
+  let draft = await service.add({ manualText: 'Bet -110' });
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'late', scheduledLocal: '2026-12-11T17:30' }, telegram);
+  const row = [...setup.db.rows.values()][0];
+  const snapshot = JSON.parse(row.payload);
+  snapshot.schedules[0] = { ...snapshot.schedules[0], status: 'processing', startedAt: '2026-12-11T22:00:00Z', deliveryKeys: ['interrupted'] };
+  snapshot.deliveries = [{ key: 'interrupted', name: 'Sam', channel: '-100123', status: 'sending' }];
+  row.payload = JSON.stringify(snapshot);
+  setup.at('2026-12-11T22:30:00Z'); await createSendsService(setup.options).processDue(telegram);
+  const [saved] = await service.list();
+  assert.equal(saved.schedules[0].status, 'uncertain');
+  assert.equal(saved.deliveries[0].status, 'uncertain');
+  assert.equal(saved.schedules[1].status, 'sent');
+  assert.equal(setup.sent.length, 1); assert.equal(setup.sent[0].chatId, '-100456');
+});
+
+test('another worker cannot claim a scheduled send that has already reserved its deliveries', async () => {
+  const setup = scheduledSetup(); const { service } = setup;
+  let begin, finish, calls = 0;
+  const started = new Promise(resolve => { begin = resolve; });
+  const telegram = { async sendMessage() { calls++; begin(); await new Promise(resolve => { finish = resolve; }); return { message: { messageId: 1 } }; } };
+  let draft = await service.add({ manualText: 'Bet -110' });
+  draft = await service.schedule(draft.id, { ...draft, groupId: 'early', scheduledLocal: '2026-12-11T17:00' }, telegram);
+  setup.at('2026-12-11T22:00:00Z');
+  const running = service.processDue(telegram); await started;
+  await createSendsService(setup.options).processDue(telegram);
+  assert.equal(calls, 1);
+  const [processing] = await service.list();
+  await assert.rejects(service.cancelSchedule(draft.id, { revision: processing.revision, scheduleId: draft.schedules[0].id }), /already started/);
+  finish(); await running;
+  assert.equal((await service.list())[0].schedules[0].status, 'sent');
+});
+
 test('markets cover both teams and match totals while respecting format and missing model fairs', () => {
   const groups = marketGroups(game);
   assert.equal(groups.length, 3);

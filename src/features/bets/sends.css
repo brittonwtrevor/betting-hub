@@ -22,7 +22,29 @@
 .send-markets input::placeholder, .send-notes textarea::placeholder { color: #000; opacity: 1; }
 .send-card-details td { white-space: normal; }
 .send-card-details fieldset { display: flex; flex-wrap: wrap; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
-.send-recipient-actions { flex-basis: 100%; }
+.send-recipient-actions { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.send-recipient:has(input:checked) { border-color: var(--accent); background: #edf6ff; }
+.send-recipient-actions .send-group-selected { border-color: var(--accent); background: #edf6ff; }
+.send-recipient-actions a { font-size: 13px; }
+.send-schedule-controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--line); }
+.send-schedule-controls label, .send-group-form > label { display: flex; flex-direction: column; gap: 7px; font-size: 13px; font-weight: 600; }
+.send-schedule-controls input, .send-group-form > label input { min-height: 36px; border: 1px solid var(--line); border-radius: 5px; padding: 7px 10px; background: var(--paper); color: #000; font: inherit; }
+.send-schedule-controls p { flex-basis: 100%; font-size: 12px; line-height: 1.6; }
+.send-schedule-list { padding: 16px 20px; border-top: 1px solid var(--line); font-size: 13px; }
+.send-schedule-list h3 { font-size: 14px; margin-bottom: 8px; }
+.send-schedule-list > p { margin-bottom: 10px; }
+.send-schedule-list ul { list-style: none; padding: 0; margin: 0; }
+.send-schedule-list li { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); line-height: 1.7; }
+.send-schedule-list small { display: block; }
+.send-schedule-list summary { cursor: pointer; }
+.send-group-form { display: grid; gap: 16px; padding: 20px; }
+.send-group-form h2 { font-size: 16px; }
+.send-group-form fieldset { display: flex; flex-wrap: wrap; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+.send-group-form legend { font-size: 13px; padding: 0 6px; }
+.send-group-form small { display: block; margin-top: 4px; font-size: 12px; }
+.send-group-actions, .send-group-delete { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.send-group-delete { padding: 16px 20px; border-top: 1px solid var(--line); font-size: 13px; }
+.send-group-intro { flex: 1 1 300px; font-size: 14px; line-height: 1.7; }
 .send-card-details th, .send-notes th { font-size: 13px; font-weight: 550; vertical-align: top; }
 .send-recipient {
   --checkbox-fill: #fff0a8;

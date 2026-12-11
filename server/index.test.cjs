@@ -217,3 +217,33 @@ test('feed telemetry requires authentication and serves read-only data without c
   assert.equal(response.headers['Cache-Control'], 'private, no-store');
   assert.equal((await request(url, { authorization: auth, method: 'HEAD', useHandler })).body, '');
 });
+
+test('send groups and schedule actions require authenticated same-site JSON and dispatch to the correct services', async () => {
+  const calls = [];
+  const telegramService = {};
+  const useHandler = createHandler({ ...credentials, directory, telegramService,
+    sendGroupsService: {
+      async list() { return [{ id: 'g1' }]; },
+      async save(id, body) { calls.push(['group', id, body]); return { id: id || 'g1' }; },
+      async remove(id, body) { calls.push(['remove', id, body]); },
+    },
+    sendsService: {
+      async schedule(id, body, telegram) { assert.equal(telegram, telegramService); calls.push(['schedule', id, body]); return { id }; },
+      async cancelSchedule(id, body) { calls.push(['cancel', id, body]); return { id }; },
+    },
+  });
+  const options = { useHandler, authorization: auth, method: 'POST', headers: { 'content-type': 'application/json', 'x-betting-hub': 'sends' }, body: { revision: 2 } };
+  for (const url of ['/api/send-groups', '/api/send-drafts/d1/schedule', '/api/send-drafts/d1/cancel-schedule']) {
+    assert.equal((await request(url, { ...options, authorization: undefined })).status, 401);
+    assert.equal((await request(url, { ...options, headers: {} })).status, 403);
+    assert.equal((await request(url, { ...options, headers: { ...options.headers, 'sec-fetch-site': 'cross-site' } })).status, 403);
+  }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(JSON.parse((await request('/api/send-groups', { ...options, method: 'GET' })).body), { groups: [{ id: 'g1' }] });
+  assert.equal((await request('/api/send-groups', { ...options, method: 'HEAD' })).body, '');
+  for (const [url, method] of [['/api/send-groups', 'POST'], ['/api/send-groups/g1', 'PATCH'], ['/api/send-groups/g1', 'DELETE'], ['/api/send-drafts/d1/schedule', 'POST'], ['/api/send-drafts/d1/cancel-schedule', 'POST']]) {
+    assert.equal((await request(url, { ...options, method })).status, 200);
+  }
+  assert.deepEqual(calls.map(call => call[0]), ['group', 'group', 'remove', 'schedule', 'cancel']);
+  assert.equal((await request('/api/send-drafts/d1/schedule', { ...options, method: 'GET' })).status, 405);
+});

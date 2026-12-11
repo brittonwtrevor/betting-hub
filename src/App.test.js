@@ -6,7 +6,7 @@ import App from './App';
 beforeEach(() => {
   window.history.replaceState(null, '', '/');
   window.scrollTo = jest.fn();
-  global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ games: [], columns: [], source: {}, drafts: [], partners: [], bets: [], feeds: [], tasks: [], messages: [] }) });
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ games: [], columns: [], source: {}, drafts: [], groups: [], partners: [], bets: [], feeds: [], tasks: [], messages: [] }) });
 });
 afterEach(() => { delete global.fetch; });
 

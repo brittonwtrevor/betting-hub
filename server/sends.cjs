@@ -4,6 +4,7 @@ const { allMarkets, gameDescription } = require('../src/features/bets/markets');
 const { chatId } = require('./telegram.cjs');
 const { createWebhookDelivery } = require('./webhook-delivery.cjs');
 const { sanitizeWebhookDiagnostic } = require('./webhook-diagnostics.cjs');
+const { easternInstant } = require('../src/features/bets/scheduleTime');
 const invalid = message => Object.assign(new Error(message), { status: 400 });
 function text(value, max = 200, required = false) {
   if (value == null && !required) return '';
@@ -113,7 +114,7 @@ function webhookPayload(draft, partner, deliveryId, message, sentAt) {
     sport: draft.game.sport, league: draft.game.league || '', instructions: draft.manualText || message,
     markets: draft.markets.map(({ id, label, line, playTo }) => ({ id, label, line, playTo })), notes: draft.notes };
 }
-function createSendsService({ env = process.env, createPool, partnersService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), clock = Date.now,
+function createSendsService({ env = process.env, createPool, partnersService, sendGroupsService, webhookDelivery = createWebhookDelivery(), now = () => new Date(), clock = Date.now,
   logger = console, makeId = randomUUID, numberStart = () => randomInt(1000) } = {}) {
   let pool;
   let schema;
@@ -162,15 +163,35 @@ function createSendsService({ env = process.env, createPool, partnersService, we
     await connection.execute('UPDATE hub_send_drafts SET payload = ? WHERE id = ?', [JSON.stringify(next), draft.id]);
     return next;
   }
-  return {
+  async function resolveRecipients(recipients) {
+    if (!Array.isArray(recipients) || recipients.some(partner => !partner || typeof partner.id !== 'string')) throw invalid('Invalid partners.');
+    const partners = partnersService ? await partnersService.list() : null;
+    const resolved = recipients.map(recipient => {
+      if (!partners) return recipient;
+      const partner = partners.find(item => item.id === recipient.id || item.legacyIds?.includes(recipient.id));
+      if (!partner) throw invalid('A selected partner no longer exists. Refresh Sends.');
+      return { id: partner.id, name: partner.name, telegramChannel: partner.telegramChannel, webhook: partner.webhook };
+    });
+    if (!resolved.length) throw invalid('Select at least one partner / Telegram group before sending.');
+    for (const partner of resolved) {
+      try { chatId(partner.telegramChannel); }
+      catch { throw invalid(`Add a numeric Telegram chat ID or public @channel for ${partner.name} in Partner Accounting. Invite links cannot receive messages.`); }
+    }
+    return [...new Map(resolved.map(partner => [partner.id, partner])).values()];
+  }
+  const service = {
     async findByBetIds(ids) {
       if (!ids.length) return [];
       const db = await database();
       const [rows] = await db.execute(`SELECT ids.bet_id, ids.draft_id, drafts.payload
         FROM hub_send_ids ids LEFT JOIN hub_send_drafts drafts ON drafts.id = ids.draft_id
         WHERE ids.bet_id IN (${ids.map(() => '?').join(', ')})`, ids);
-      return rows.map(row => ({ betId: row.bet_id, draftId: row.draft_id,
-        context: row.payload == null ? null : typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload }));
+      return rows.map(row => {
+        const context = row.payload == null ? null : typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+        if (context?.deliveryRecipients) context.recipients = [...new Map([...context.recipients, ...context.deliveryRecipients]
+          .map(partner => [`${partner.id}\n${partner.telegramChannel}`, partner])).values()];
+        return { betId: row.bet_id, draftId: row.draft_id, context };
+      });
     },
     async list() {
       const db = await database();
@@ -232,24 +253,116 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         return next;
       });
     },
-    async send(id, input, telegram) {
+    async schedule(id, input, telegram) {
       if (!telegram) throw invalid('Configure the Telegram bot in DigitalOcean runtime settings first.');
-      const partners = partnersService ? await partnersService.list() : null;
+      let scheduledAt;
+      try { scheduledAt = easternInstant(input?.scheduledLocal); } catch (error) { throw invalid(error.message); }
+      if (Date.parse(scheduledAt) <= now().getTime()) throw invalid('Choose a future send time in Eastern time.');
+      const group = input.groupId ? (await sendGroupsService.list()).find(item => item.id === input.groupId) : null;
+      if (input.groupId && !group) throw invalid('This send group no longer exists. Refresh Send Groups.');
+      if (group && input.groupRevision !== undefined && group.revision !== input.groupRevision) throw Object.assign(new Error('This group changed. Refresh Sends before scheduling.'), { status: 409 });
+      let recipients = input.recipients;
+      if (group) {
+        const partners = await partnersService.list();
+        recipients = group.partnerIds.map(partnerId => {
+          const partner = partners.find(item => item.id === partnerId);
+          if (!partner) throw invalid('A partner in this group no longer exists. Update the group before scheduling.');
+          return partner;
+        });
+      }
+      // Validate editable fields before resolving destinations from central records.
+      if (!Array.isArray(recipients) || recipients.length > 100) throw invalid('Invalid partners.');
+      recipients = await resolveRecipients(recipients);
+      return transaction(async connection => {
+        const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
+        if (!row) throw Object.assign(new Error('This draft no longer exists. Refresh Sends.'), { status: 404 });
+        if (input.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before scheduling.'), { status: 409 });
+        const current = await identify(connection, decode(row));
+        requireIdle(current);
+        const next = editDraft(current, { ...input, recipients });
+        telegramText(next);
+        const schedules = [...(current.schedules || [])];
+        if (schedules.length >= 100) throw invalid('This card already has 100 scheduled sends. Create a new card.');
+        if (schedules.some(item => item.status === 'pending' && item.scheduledAt === scheduledAt &&
+          JSON.stringify(item.snapshot.recipients.map(partner => partner.id).sort()) === JSON.stringify(recipients.map(partner => partner.id).sort()))) {
+          throw Object.assign(new Error('This selection is already scheduled for that time.'), { status: 409 });
+        }
+        schedules.push({ id: makeId(), groupId: group?.id || null, groupName: group?.name || 'Selected partners',
+          scheduledAt, status: 'pending', createdAt: now().toISOString(),
+          snapshot: { markets: next.markets, manualText: next.manualText, notes: next.notes, recipients: next.recipients } });
+        const draft = { ...next, schedules, updatedAt: now().toISOString(), revision: row.revision + 1 };
+        await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), id]);
+        return draft;
+      });
+    },
+    async cancelSchedule(id, input) {
+      return transaction(async connection => {
+        const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
+        if (!row) throw Object.assign(new Error('This draft no longer exists. Refresh Sends.'), { status: 404 });
+        if (input?.revision !== row.revision) throw Object.assign(new Error('This draft changed. Refresh Sends before cancelling.'), { status: 409 });
+        const current = decode(row);
+        const schedule = current.schedules?.find(item => item.id === input.scheduleId);
+        if (schedule?.status !== 'pending') throw Object.assign(new Error('This send has already started or was cancelled. Refresh Sends.'), { status: 409 });
+        const draft = { ...current, schedules: current.schedules.map(item => item.id === schedule.id ? { ...item, status: 'cancelled' } : item), revision: row.revision + 1 };
+        await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), id]);
+        return draft;
+      });
+    },
+    async processDue(telegram) {
+      const drafts = await service.list();
+      const results = await Promise.allSettled(drafts.map(async draft => {
+        // A process can stop after reserving deliveries. Preserve uncertainty
+        // rather than sending those messages twice, and unblock later groups.
+        if (draft.schedules?.some(item => item.status === 'processing' && now().getTime() - Date.parse(item.lastActivityAt || item.startedAt) > 600000)) {
+          await transaction(async connection => {
+            const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [draft.id]);
+            if (!row) return;
+            const current = decode(row);
+            const stale = current.schedules.filter(item => item.status === 'processing' && now().getTime() - Date.parse(item.lastActivityAt || item.startedAt) > 600000);
+            if (!stale.length) return;
+            const keys = new Set(stale.flatMap(item => item.deliveryKeys));
+            const deliveries = current.deliveries.map(item => keys.has(item.key) && item.status === 'sending' ? { ...item, status: 'uncertain', error: 'Scheduled delivery was interrupted. Check the partner chat before retrying.' } : item);
+            const schedules = current.schedules.map(item => stale.some(old => old.id === item.id) ? { ...item,
+              status: deliveries.filter(delivery => item.deliveryKeys.includes(delivery.key)).every(delivery => delivery.status === 'sent') ? 'sent' : 'uncertain', finishedAt: now().toISOString() } : item);
+            await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify({ ...current, schedules, deliveries }), draft.id]);
+          });
+        }
+        const due = (draft.schedules || []).filter(item => item.status === 'pending' && Date.parse(item.scheduledAt) <= now().getTime())
+          .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+        for (const schedule of due) {
+          try { await service.send(draft.id, null, telegram, schedule.id); }
+          catch (error) {
+            // Busy cards and transient database errors stay queued. Invalid
+            // recipients/configuration fail visibly, without retrying every tick.
+            if (error.status !== 400) continue;
+            await transaction(async connection => {
+              const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [draft.id]);
+              if (!row) return;
+              const current = decode(row);
+              const next = { ...current, schedules: current.schedules.map(item => item.id === schedule.id && item.status === 'pending' ? { ...item, status: 'failed', error: error.message } : item) };
+              await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(next), draft.id]);
+            });
+          }
+        }
+      }));
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    },
+    async send(id, input, telegram, scheduleId) {
+      if (!telegram) throw invalid('Configure the Telegram bot in DigitalOcean runtime settings first.');
       // Reserve delivery in a committed transaction before contacting Telegram. The
       // fingerprint prevents repeat clicks/retries from duplicating confirmed sends.
       const prepared = await transaction(async connection => {
         const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
         if (!row) throw Object.assign(new Error('This draft no longer exists. Refresh Sends.'), { status: 404 });
-        if (input?.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before sending.'), { status: 409 });
+        const current = decode(row);
+        const schedule = scheduleId && current.schedules?.find(item => item.id === scheduleId);
+        if (scheduleId && (schedule?.status !== 'pending' || Date.parse(schedule.scheduledAt) > now().getTime())) return { skip: true, draft: current };
+        if (!scheduleId && input?.revision !== row.revision) throw Object.assign(new Error('This draft changed on another screen. Refresh Sends before sending.'), { status: 409 });
         requireIdle(decode(row));
-        const next = editDraft(await identify(connection, decode(row)), input);
-        if (partners) next.recipients = next.recipients.map(recipient => {
-          const partner = partners.find(item => item.id === recipient.id || item.legacyIds?.includes(recipient.id));
-          if (!partner) throw invalid('A selected partner no longer exists. Refresh Sends.');
-          return { id: partner.id, name: partner.name, telegramChannel: partner.telegramChannel, webhook: partner.webhook };
-        });
-        next.recipients = [...new Map(next.recipients.map(partner => [partner.id, partner])).values()];
-        if (!next.recipients.length) throw invalid('Select at least one partner / Telegram group before sending.');
+        const identified = await identify(connection, current);
+        const next = schedule ? editDraft({ ...identified, ...schedule.snapshot }, schedule.snapshot) : editDraft(identified, input);
+        next.recipients = await resolveRecipients(next.recipients);
         const destinations = new Map();
         for (const partner of next.recipients) {
           let channel;
@@ -263,8 +376,10 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         const fingerprint = createHash('sha256').update(fingerprintText).digest('hex');
         const deliveries = [...(next.deliveries || [])];
         const pending = [];
+        const deliveryKeys = [];
         for (const { name, channel } of destinations.values()) {
           const key = createHash('sha256').update(`${channel.toLowerCase()}\n${fingerprint}`).digest('hex');
+          deliveryKeys.push(key);
           const previous = deliveries.find(delivery => delivery.key === key);
           if (previous?.status === 'sent' || previous?.status === 'uncertain') continue;
           const delivery = { key, name, channel, status: 'sending', attemptedAt: now().toISOString() };
@@ -275,6 +390,7 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         for (const partner of next.recipients.filter(item => item.webhook?.enabled)) {
           const channel = partner.webhook.url;
           const key = createHash('sha256').update(`webhook\n${partner.id}\n${channel}\n${fingerprint}`).digest('hex');
+          deliveryKeys.push(key);
           const previous = deliveries.find(delivery => delivery.key === key);
           if (previous?.status === 'sent') continue;
           const payload = previous?.payload || webhookPayload(next, partner, key, message, now().toISOString());
@@ -283,10 +399,14 @@ function createSendsService({ env = process.env, createPool, partnersService, we
           if (previous) deliveries.splice(deliveries.indexOf(previous), 1, delivery); else deliveries.push(delivery);
           pending.push(delivery);
         }
-        const draft = { ...next, deliveries, updatedAt: now().toISOString(), revision: row.revision + 1 };
+        const deliveryRecipients = [...new Map([...(current.deliveryRecipients || []), ...next.recipients]
+          .map(partner => [`${partner.id}\n${partner.telegramChannel}`, partner])).values()];
+        const draft = { ...(schedule ? current : next), deliveries, deliveryRecipients, updatedAt: now().toISOString(), revision: row.revision + 1,
+          ...(schedule ? { schedules: current.schedules.map(item => item.id === schedule.id ? { ...item, status: 'processing', startedAt: now().toISOString(), deliveryKeys } : item) } : {}) };
         await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(draft), id]);
         return { draft, pending, message };
       });
+      if (prepared.skip) return prepared.draft;
       let draft = prepared.draft;
       for (const delivery of prepared.pending) {
         const attemptStarted = clock();
@@ -331,11 +451,25 @@ function createSendsService({ env = process.env, createPool, partnersService, we
           const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
           if (!row) throw Object.assign(new Error('Delivery may have completed. Check Telegram before sending again.'), { status: 409 });
           const current = decode(row);
-          const next = { ...current, deliveries: current.deliveries.map(item => item.key === delivery.key ? { ...item, ...outcome } : item), revision: row.revision + 1 };
+          const next = { ...current, deliveries: current.deliveries.map(item => item.key === delivery.key ? { ...item, ...outcome } : item), revision: row.revision + 1,
+            ...(scheduleId ? { schedules: current.schedules.map(item => item.id === scheduleId ? { ...item, lastActivityAt: now().toISOString() } : item) } : {}) };
           await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(next), id]);
           return next;
         });
       }
+      if (scheduleId) draft = await transaction(async connection => {
+        const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
+        const current = decode(row);
+        const schedules = current.schedules.map(item => {
+          if (item.id !== scheduleId) return item;
+          const outcomes = current.deliveries.filter(delivery => item.deliveryKeys.includes(delivery.key));
+          const status = outcomes.every(delivery => delivery.status === 'sent') ? 'sent' : outcomes.some(delivery => ['uncertain', 'sending'].includes(delivery.status)) ? 'uncertain' : 'failed';
+          return { ...item, status, finishedAt: now().toISOString() };
+        });
+        const next = { ...current, schedules, revision: row.revision + 1 };
+        await connection.execute('UPDATE hub_send_drafts SET payload = ?, revision = revision + 1 WHERE id = ?', [JSON.stringify(next), id]);
+        return next;
+      });
       return draft;
     },
     async remove(id, revision) {
@@ -344,10 +478,12 @@ function createSendsService({ env = process.env, createPool, partnersService, we
         const [[row]] = await connection.execute('SELECT payload, revision FROM hub_send_drafts WHERE id = ? FOR UPDATE', [id]);
         if (!row || row.revision !== revision) throw Object.assign(new Error('This draft changed or was removed. Refresh Sends.'), { status: 409 });
         requireIdle(decode(row));
+        if (decode(row).schedules?.some(item => ['pending', 'processing'].includes(item.status))) throw Object.assign(new Error('Cancel pending scheduled sends before removing this card.'), { status: 409 });
         await connection.execute('DELETE FROM hub_send_drafts WHERE id = ? AND revision = ?', [id, revision]);
       });
     },
     async close() { if (pool) await pool.end(); },
   };
+  return service;
 }
 module.exports = { createSendsService, normalizeGame, chooseMarkets, editDraft, gameKey, teamPrefix, telegramText };

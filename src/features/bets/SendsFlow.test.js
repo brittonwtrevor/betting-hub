@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import App from '../../App';
 import { allMarkets } from './markets';
 import { easternBetDay } from './BetFilters';
+import { easternInstant } from './scheduleTime';
 const today = easternBetDay(new Date());
 const relativeDay = days => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10);
 const game = { sport: 'lol', match_id: '11', game_id: '101', team_a: 'Alpha', team_b: 'Bravo', league: 'LCK', begin_at: `${today} 19:00:00`, series_format: 'BO3', xgb_map1: -150, bo3_price: -184, islastlineup: 1 };
@@ -23,6 +24,7 @@ beforeEach(() => {
   window.localStorage.setItem('betting-hub.partner-names.v1', JSON.stringify([{ id: 'sam', name: 'Sam', telegramChannel: '-100123' }]));
   saved = []; failSave = false;
   global.fetch = jest.fn(async (url, options = {}) => {
+    if (url === '/api/send-groups') return response({ groups: [] });
     if (url === '/api/partners/import') return response({ imported: true });
     if (url === '/api/partners') return response({ partners: [
       { id: 'sam', name: 'Sam', telegramChannel: '-100123', revision: 1 },
@@ -33,7 +35,7 @@ beforeEach(() => {
     const body = options.body && JSON.parse(options.body);
     if (url.endsWith('/send')) {
       if (failSave) return response({ message: 'Unable to confirm delivery. Check the partner chat.' }, false);
-      saved = [{ ...body, revision: body.revision + 2, deliveries: [{ key: 'delivery-1', name: 'Sam', channel: '-100123', status: 'sent', sentAt: '2026-11-04T19:00:00Z' }] }];
+      saved = [{ ...saved[0], ...body, revision: body.revision + 2, deliveries: [{ key: 'delivery-1', name: 'Sam', channel: '-100123', status: 'sent', sentAt: '2026-11-04T19:00:00Z' }] }];
       return response({ draft: saved[0] });
     }
     if (options.method === 'POST') {
@@ -50,7 +52,7 @@ beforeEach(() => {
       return response({ draft: saved[0] });
     }
     if (options.method === 'PATCH') {
-      saved = [{ ...body, revision: body.revision + 1 }];
+      saved = [{ ...saved[0], ...body, revision: body.revision + 1 }];
       return response({ draft: saved[0] });
     }
     if (options.method === 'DELETE') { saved = []; return response({ removed: true }); }
@@ -58,6 +60,74 @@ beforeEach(() => {
   });
 });
 afterEach(() => { delete global.fetch; window.localStorage.clear(); });
+
+test('creates reusable groups, selects exactly their partners, queues different Eastern times, and cancels a send', async () => {
+  window.history.replaceState(null, '', '/#/bets?tab=groups');
+  saved = [{ id: 'draft-1', betId: 'CHI145', manualText: 'Chiefs -3.5 at -110', game: { sport: 'other' },
+    markets: [], recipients: [], notes: '', revision: 1, createdAt: new Date().toISOString() }];
+  let groups = [];
+  const fallback = fetch.getMockImplementation();
+  fetch.mockImplementation(async (url, options = {}) => {
+    const body = options.body && JSON.parse(options.body);
+    if (url === '/api/send-groups') {
+      if (options.method === 'POST') { const group = { ...body, id: `g${groups.length + 1}`, revision: 1 }; groups.push(group); return response({ group }); }
+      return response({ groups });
+    }
+    if (url.endsWith('/cancel-schedule')) {
+      saved = [{ ...saved[0], revision: saved[0].revision + 1, schedules: saved[0].schedules.map(item => item.id === body.scheduleId ? { ...item, status: 'cancelled' } : item) }];
+      return response({ draft: saved[0] });
+    }
+    if (url.endsWith('/schedule')) {
+      const group = groups.find(item => item.id === body.groupId);
+      saved = [{ ...saved[0], ...body, revision: saved[0].revision + 1, schedules: [...(saved[0].schedules || []), {
+        id: `s${saved[0].schedules?.length || 0}`, groupName: group.name, status: 'pending', scheduledAt: easternInstant(body.scheduledLocal),
+        snapshot: { ...body },
+      }] }];
+      return response({ draft: saved[0] });
+    }
+    return fallback(url, options);
+  });
+  const user = userEvent.setup(); render(<App />);
+  const create = screen.getByRole('button', { name: 'Create group' });
+  await waitFor(() => expect(create).toBeEnabled());
+  for (const [name, partner] of [['Early', 'Sam'], ['Later', 'Alex']]) {
+    await user.click(create);
+    await user.type(screen.getByLabelText('Group name'), name);
+    await user.click(screen.getByRole('checkbox', { name: new RegExp(partner) }));
+    await user.click(screen.getByRole('button', { name: 'Save group' }));
+    await screen.findByRole('article', { name: `Send group ${name}` });
+  }
+  expect(groups.map(group => group.partnerIds)).toEqual([['sam'], ['alex']]);
+  await user.click(screen.getByRole('tab', { name: 'Sends', exact: true }));
+  const card = await screen.findByRole('article', { name: 'Manual bet' });
+  const early = await within(card).findByRole('button', { name: 'Early', exact: true });
+  const late = within(card).getByRole('button', { name: 'Later', exact: true });
+  await user.click(within(card).getByRole('button', { name: 'Select all partners' }));
+  await user.click(early);
+  expect(early).toHaveAttribute('aria-pressed', 'true');
+  expect(within(card).getByRole('checkbox', { name: /Sam/ })).toBeChecked();
+  expect(within(card).getByRole('checkbox', { name: /Alex/ })).not.toBeChecked();
+  fireEvent.change(within(card).getByLabelText('Send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:00` } });
+  await user.click(within(card).getByRole('button', { name: 'Schedule send' }));
+  await within(card).findByRole('region', { name: 'Scheduled sends' });
+  expect(saved[0].schedules[0].snapshot.groupId).toBe('g1');
+  expect(saved[0].schedules[0].snapshot.recipients.map(partner => partner.id)).toEqual(['sam']);
+  await user.click(late);
+  expect(within(card).getByRole('checkbox', { name: /Sam/ })).not.toBeChecked();
+  expect(within(card).getByRole('checkbox', { name: /Alex/ })).toBeChecked();
+  fireEvent.change(within(card).getByLabelText('Send at (Eastern time)'), { target: { value: `${relativeDay(1)}T17:30` } });
+  await user.click(within(card).getByRole('button', { name: 'Schedule send' }));
+  await waitFor(() => expect(within(card).getAllByRole('button', { name: 'Cancel scheduled send' })).toHaveLength(2));
+  expect(saved[0].schedules.map(item => item.snapshot.scheduledLocal)).toEqual([`${relativeDay(1)}T17:00`, `${relativeDay(1)}T17:30`]);
+  expect(saved[0].schedules[1].snapshot.recipients.map(partner => partner.id)).toEqual(['alex']);
+  const calls = fetch.mock.calls.filter(([url]) => url.endsWith('/schedule'));
+  expect(calls).toHaveLength(2);
+  expect(JSON.parse(calls[1][1].body)).not.toHaveProperty('schedules');
+  await user.click(within(card).getAllByRole('button', { name: 'Cancel scheduled send' })[0]);
+  expect(await within(card).findByText('Cancelled', { selector: 'strong' })).toBeInTheDocument();
+  expect(saved[0].schedules[0].status).toBe('cancelled');
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/send'))).toBe(false);
+});
 
 test('webhook-enabled partners show both delivery outcomes when sending a bet', async () => {
   window.history.replaceState(null, '', '/#/bets');
@@ -69,7 +139,7 @@ test('webhook-enabled partners show both delivery outcomes when sending a bet', 
       webhook: { enabled: true, url: 'https://partner.example/bets' } }] });
     if (url.endsWith('/send')) {
       const body = JSON.parse(options.body);
-      return response({ draft: { ...body, revision: 2, deliveries: [
+      return response({ draft: { ...saved[0], ...body, revision: 2, deliveries: [
         { key: 'telegram', name: 'Sam', channel: '-100123', status: 'sent', sentAt: new Date().toISOString() },
         { key: 'webhook', transport: 'webhook', name: 'Sam', channel: 'https://partner.example/bets', status: 'failed', error: 'Webhook returned HTTP 503.', attempts: [
           { attemptedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), status: 'failed', error: 'Webhook DNS lookup failed (ENOTFOUND).',
@@ -128,24 +198,34 @@ test('creates and sends a manual bet with an assigned ID and edited instructions
     recipients: [{ id: 'sam', telegramChannel: '-100123' }] });
 });
 
-test('filters Sends independently by sport and Eastern game date, with all dates and reset', async () => {
+test('filters Sends by sport, league, and Eastern game date while preserving edits', async () => {
   window.history.replaceState(null, '', '/#/bets');
-  const draft = (id, sport, begin_at) => ({
-    id, game: { ...game, sport, begin_at, team_a: id }, revision: 1, markets: [], recipients: [], notes: '',
+  const draft = (id, sport, league, begin_at) => ({
+    id, game: { ...game, sport, league, begin_at, team_a: id }, revision: 1, markets: [], recipients: [], notes: '',
   });
   saved = [
-    draft('LoL match', 'lol', game.begin_at),
-    draft('Yesterday hockey', 'hockey', `${today}T01:00:00Z`),
-    draft('Tomorrow hockey', 'hockey', `${relativeDay(1)}T19:00:00Z`),
+    draft('LoL match', 'lol', 'LCK', game.begin_at),
+    draft('Yesterday hockey', 'hockey', 'NHL', `${today}T01:00:00Z`),
+    draft('Tomorrow hockey', 'hockey', 'NHL', `${relativeDay(1)}T19:00:00Z`),
+    draft('Other hockey', 'hockey', 'AHL', `${today}T19:00:00Z`),
   ];
   const user = userEvent.setup();
   render(<App />);
   const card = await screen.findByRole('article', { name: 'LoL match vs Bravo' });
   const cardOrder = () => screen.getAllByRole('article').map(item => item.getAttribute('aria-label'));
   const sport = screen.getByRole('combobox', { name: 'Sport' });
-  expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo', 'LoL match vs Bravo']);
+  const league = screen.getByRole('combobox', { name: 'League' });
+  expect(within(league).getAllByRole('option').map(option => option.textContent)).toEqual(['All leagues', 'AHL', 'LCK', 'NHL']);
+  expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo', 'LoL match vs Bravo', 'Other hockey vs Bravo']);
   await user.type(within(card).getByLabelText('Notes'), 'Keep this note');
+  await user.selectOptions(league, 'LCK');
+  expect(cardOrder()).toEqual(['LoL match vs Bravo']);
+  expect(sport).toHaveValue('all');
   await user.selectOptions(sport, 'hockey');
+  expect(league).toHaveValue('');
+  expect(within(league).getAllByRole('option').map(option => option.textContent)).toEqual(['All leagues', 'AHL', 'NHL']);
+  expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo', 'Other hockey vs Bravo']);
+  await user.selectOptions(league, 'NHL');
   expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo']);
   await user.click(screen.getByText('Game dates (ET) · Today onward'));
   fireEvent.change(screen.getByLabelText('From (ET)'), { target: { value: relativeDay(-1) } });
@@ -156,7 +236,25 @@ test('filters Sends independently by sport and Eastern game date, with all dates
   await user.click(screen.getByRole('button', { name: 'Reset dates' }));
   expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo']);
   await user.selectOptions(sport, 'all');
+  expect(league).toHaveValue('NHL');
+  expect(cardOrder()).toEqual(['Tomorrow hockey vs Bravo']);
+  await user.selectOptions(league, '');
   expect(within(card).getByLabelText('Notes')).toHaveValue('Keep this note');
+});
+
+test('creating a manual bet clears league filtering so the new draft is visible', async () => {
+  window.history.replaceState(null, '', '/#/bets');
+  saved = [{ id: 'draft-1', game, revision: 1, markets: [], recipients: [], notes: '' }];
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole('article', { name: 'Alpha vs Bravo' });
+  const league = screen.getByRole('combobox', { name: 'League' });
+  await user.selectOptions(league, 'LCK');
+  await user.click(screen.getByRole('button', { name: 'Add manual bet' }));
+  await user.type(screen.getByLabelText('Bet instructions'), 'Chiefs -3.5');
+  await user.click(screen.getByRole('button', { name: 'Create draft & Bet ID' }));
+  expect(await screen.findByRole('article', { name: 'Manual bet' })).toBeVisible();
+  expect(league).toHaveValue('');
 });
 
 test('selects markets, edits independent play-to prices and total lines, and persists across page changes', async () => {

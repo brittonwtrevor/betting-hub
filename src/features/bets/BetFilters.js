@@ -29,7 +29,7 @@ export function newestDateFirst(left, right) {
   return (right || '').localeCompare(left || '');
 }
 
-export default function BetFilters({ sport, onSportChange, dates, onDatesChange, defaults, defaultLabel, dateLabel, days }) {
+export default function BetFilters({ sport, onSportChange, league, onLeagueChange, leagueOptions, dates, onDatesChange, defaults, defaultLabel, dateLabel, days }) {
   const { from, through } = dates ?? defaults;
   const sliderDays = [defaults.from, defaults.through, from, through, ...days].filter(Boolean);
   const min = sliderDays.reduce((oldest, day) => day < oldest ? day : oldest, defaults.from);
@@ -38,6 +38,7 @@ export default function BetFilters({ sport, onSportChange, dates, onDatesChange,
     : from && through ? `${from} to ${through}` : from ? `From ${from}` : `Through ${through}`;
   return <>
     <SelectField label="Sport" value={sport} onChange={onSportChange} options={sportOptions} />
+    {onLeagueChange && <SelectField label="League" value={league} onChange={onLeagueChange} options={leagueOptions} />}
     <details className="bet-date-filter">
       <summary>{dateLabel} (ET) · {summary}</summary>
       <div className="bet-date-fields">

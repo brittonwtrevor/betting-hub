@@ -7,8 +7,11 @@ import { formatOdds, gameDescription } from './markets';
 import BetFilters, { defaultBetDates, easternBetDay, matchesBetDates, newestDateFirst } from './BetFilters';
 import ConfirmsInbox from './ConfirmsInbox';
 import RawBetData from './RawBetData';
+import SendGroups from './SendGroups';
+import useSendGroups from './useSendGroups';
+import { easternInput, easternInstant } from './scheduleTime';
 
-const tabs = { sends: 'Sends', confirms: 'Confirms', raw: 'Raw Bet Data' };
+const tabs = { sends: 'Sends', groups: 'Send Groups', confirms: 'Confirms', raw: 'Raw Bet Data' };
 
 function WebhookAttemptLog({ delivery }) {
   if (delivery.transport !== 'webhook' || !delivery.attempts?.length) return null;
@@ -49,13 +52,15 @@ function ManualSendForm({ onCreate, onClose }) {
   </form>;
 }
 
-function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, onRemove }) {
+function SendCard({ draft, registeredPartners, partnersReady, groups, groupsReady, onSave, onSend, onSchedule, onCancelSchedule, onRemove }) {
   const [edited, setEdited] = useState(draft);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState('');
   const [sending, setSending] = useState(false);
+  const [scheduledLocal, setScheduledLocal] = useState('');
+  const [groupId, setGroupId] = useState('');
   useEffect(() => { setEdited(draft); setDirty(false); }, [draft]);
   const identifies = (partner, id) => partner.id === id || partner.legacyIds?.includes(id);
   const partners = [...registeredPartners, ...edited.recipients.filter(partner => !registeredPartners.some(item => identifies(item, partner.id)))];
@@ -66,7 +71,9 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
   const details = manual ? `Created ${easternTime(draft.createdAt)}` : `${gameDescription(draft.game)} · ${easternTime(draft.game.begin_at)}`;
   const instructionsReady = !manual || Boolean(edited.manualText?.trim());
   const change = next => { setEdited(next); setDirty(true); setSaved(''); };
+  const selectedGroup = groups.find(group => group.id === groupId && group.partnerIds.length === edited.recipients.length && group.partnerIds.every(id => edited.recipients.some(partner => partner.id === id)));
   function toggleRecipient(partner, checked) {
+    setGroupId('');
     const recipients = checked ? [...edited.recipients, partner] : edited.recipients.filter(item => !identifies(partner, item.id));
     change({ ...edited, recipients });
   }
@@ -92,6 +99,22 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
     } catch (failure) { setError(failure.message); }
     finally { setBusy(false); setSending(false); }
   }
+  async function schedule() {
+    setBusy(true); setError(''); setSaved('');
+    try {
+      if (Date.parse(easternInstant(scheduledLocal)) <= Date.now()) throw new Error('Choose a future send time in Eastern time.');
+      const result = await onSchedule({ ...edited, recipients: currentRecipients() }, scheduledLocal, selectedGroup);
+      setEdited(result); setDirty(false); setScheduledLocal('');
+      setSaved('Scheduled. Choose another group and time to add another send.');
+    } catch (failure) { setError(failure.message); }
+    finally { setBusy(false); }
+  }
+  async function cancelSchedule(scheduleId) {
+    setBusy(true); setError('');
+    try { await onCancelSchedule(draft, scheduleId); setSaved('Scheduled send cancelled.'); }
+    catch (failure) { setError(failure.message); }
+    finally { setBusy(false); }
+  }
   return <article className="send-card" aria-label={matchup}>
     <div className="send-card-header"><div><h2>{matchup}{draft.betId && <span className="send-bet-id" aria-label={`Bet ID ${draft.betId}`}>{draft.betId}</span>}</h2><p>{details}</p></div><button type="button" className="button button-secondary" disabled={busy} onClick={remove}>Remove card</button></div>
     <form onSubmit={save}>
@@ -110,7 +133,11 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
               {!!partners.length && <div className="send-recipient-actions">
                 <button type="button" className="button button-secondary"
                   disabled={partners.every(partner => edited.recipients.some(item => identifies(partner, item.id)))}
-                  onClick={() => change({ ...edited, recipients: partners })}>Select all partners</button>
+                  onClick={() => { setGroupId(''); change({ ...edited, recipients: partners }); }}>Select all partners</button>
+                {groupsReady && groups.map(group => <button key={group.id} type="button" className={`button button-secondary${selectedGroup?.id === group.id ? ' send-group-selected' : ''}`} aria-pressed={selectedGroup?.id === group.id}
+                  disabled={group.partnerIds.some(id => !registeredPartners.some(partner => partner.id === id))}
+                  onClick={() => { setGroupId(group.id); change({ ...edited, recipients: registeredPartners.filter(partner => group.partnerIds.includes(partner.id)) }); }}>{group.name}</button>)}
+                <a href="#/bets?tab=groups">Manage send groups</a>
               </div>}
               {!partners.length && <p><a href="#/partners">Add partners and groups in Partner Accounting →</a></p>}
               {partners.map(partner => {
@@ -130,6 +157,23 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
         </tr>
         <tr className="send-notes"><th scope="row"><label htmlFor={`notes-${draft.id}`}>Notes</label></th><td colSpan={manual ? 1 : 4}><textarea id={`notes-${draft.id}`} value={edited.notes} maxLength={2000} disabled={busy} onChange={event => change({ ...edited, notes: event.target.value })} /></td></tr>
       </tbody></table></div>
+      <div className="send-schedule-controls">
+        <label htmlFor={`schedule-${draft.id}`}>Send at (Eastern time)<input id={`schedule-${draft.id}`} type="datetime-local" min={easternInput()} value={scheduledLocal} disabled={busy} onChange={event => setScheduledLocal(event.target.value)} /></label>
+        <button type="button" className="button button-secondary" disabled={busy || !scheduledLocal || !edited.recipients.length || !partnersReady || !instructionsReady} onClick={schedule}>Schedule send</button>
+        <p>{selectedGroup ? selectedGroup.name : `${edited.recipients.length} selected partners`} · EST / EDT. Saves the current bet and selection for this time. You can close the page afterward.</p>
+      </div>
+      {!!edited.schedules?.length && <section className="send-schedule-list" aria-label="Scheduled sends">
+        <h3>Scheduled sends</h3>
+        <p>Use Refresh Sends to check delivery results. Partners who already received the same message will be skipped.</p>
+        <ul>{[...edited.schedules].sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt)).map(item => <li key={item.id}>
+          <div><strong>{item.groupName}</strong> · {easternTime(item.scheduledAt)} · <strong>{({ pending: 'Scheduled', processing: 'Awaiting delivery confirmation — refresh and check partner chats', sent: 'Sent', failed: 'Failed — check delivery details', uncertain: 'Unconfirmed — check partner chats before retrying', cancelled: 'Cancelled' })[item.status]}</strong>
+            <small>{item.snapshot.recipients.map(partner => partner.name).join(', ')}</small>
+            {item.error && <p className="sends-error">{item.error}</p>}
+            <details><summary>Scheduled bet details</summary><p>{item.snapshot.manualText || item.snapshot.markets.map(market => `${market.label}${market.line ? ` ${market.line}` : ''} · Play to ${market.playTo}`).join('; ')}</p>{item.snapshot.notes && <p>Notes: {item.snapshot.notes}</p>}</details>
+          </div>
+          {item.status === 'pending' && <button type="button" className="button button-secondary" disabled={busy || dirty} title={dirty ? 'Save changes before cancelling' : undefined} onClick={() => cancelSchedule(item.id)}>Cancel scheduled send</button>}
+        </li>)}</ul>
+      </section>}
       <div className="send-card-footer"><span>{edited.deliveries?.some(item => item.status === 'sent') ? 'Sent' : 'Draft'}{!manual && ` · ${edited.markets.length} markets`}{draft.game.publishedAt ? ` · Model published ${easternTime(draft.game.publishedAt)}` : ''}</span><div>{dirty && <span>Unsaved changes</span>}{saved && <span role="status">{saved}</span>}<button className="button button-secondary" type="submit" disabled={busy || !dirty || !partnersReady || !instructionsReady}>{busy && !sending ? 'Saving…' : 'Save changes'}</button><button className="button button-primary" type="button" disabled={busy || !edited.recipients.length || !partnersReady || !instructionsReady} onClick={send}>{sending ? 'Sending…' : hasWebhooks ? 'Send bet' : 'Send to Telegram'}</button></div></div>
       {!!edited.deliveries?.length && <ul className="send-deliveries" aria-label={edited.deliveries.some(item => item.transport === 'webhook') ? 'Delivery status' : 'Telegram delivery status'}>{edited.deliveries.map(item => <li key={item.key}>{item.name}{item.transport === 'webhook' && ' · Webhook'} ({item.transport === 'webhook' ? new URL(item.channel).host : item.channel}) · {item.status === 'sent' ? `Sent ${easternTime(item.sentAt)}` : item.status === 'sending' ? 'Awaiting delivery confirmation — refresh and check delivery status.' : item.status === 'uncertain' ? 'Delivery unconfirmed — check the partner chat. This message will not be automatically resent.' : `Failed: ${item.error}`}<WebhookAttemptLog delivery={item} /></li>)}</ul>}
       {error && <p role="alert" className="sends-error">{error}</p>}
@@ -137,11 +181,13 @@ function SendCard({ draft, registeredPartners, partnersReady, onSave, onSend, on
   </article>;
 }
 export default function ActiveBetsPage({ tab = 'sends' }) {
-  const partnerRegistry = usePartners(tab === 'sends');
-  const { drafts, load, addManual, save, send, remove } = useSends();
+  const partnerRegistry = usePartners(tab === 'sends' || tab === 'groups');
+  const groupRegistry = useSendGroups(tab === 'sends' || tab === 'groups');
+  const { drafts, load, addManual, save, send, schedule, cancelSchedule, remove } = useSends();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [sendSport, setSendSport] = useState('all');
+  const [sendLeague, setSendLeague] = useState('');
   const [sendDates, setSendDates] = useState(null);
   const [confirmFilters, setConfirmFilters] = useState(null);
   const [manualOpen, setManualOpen] = useState(false);
@@ -152,9 +198,21 @@ export default function ActiveBetsPage({ tab = 'sends' }) {
   }, [load]);
   useEffect(() => { if (tab === 'sends') refresh(); }, [refresh, tab]);
   const defaults = defaultBetDates();
+  const draftSport = draft => draft.game.sport || 'lol';
+  const leagueOptions = [
+    { value: '', label: 'All leagues' },
+    ...[...new Set([...drafts.filter(draft => sendSport === 'all' || draftSport(draft) === sendSport)
+      .map(draft => draft.game.league), sendLeague].filter(Boolean))].sort((a, b) => a.localeCompare(b))
+      .map(league => ({ value: league, label: league })),
+  ];
+  function changeSendSport(sport) {
+    setSendSport(sport);
+    if (sendLeague && !drafts.some(draft => (sport === 'all' || draftSport(draft) === sport) && draft.game.league === sendLeague)) setSendLeague('');
+  }
   async function createManual(instructions) {
     const draft = await addManual(instructions);
     if (sendSport !== 'all' && sendSport !== draft.game.sport) setSendSport('all');
+    setSendLeague('');
     if (!matchesBetDates(easternBetDay(parseDate(draft.createdAt)), sendDates ?? defaults)) setSendDates(null);
     setManualOpen(false);
   }
@@ -162,27 +220,34 @@ export default function ActiveBetsPage({ tab = 'sends' }) {
     const time = parseDate(draft.manualText ? draft.createdAt : draft.game.begin_at);
     const day = easternBetDay(time);
     return { draft, day, time: time?.toISOString(),
-      visible: (sendSport === 'all' || (draft.game.sport || 'lol') === sendSport) && matchesBetDates(day, sendDates ?? defaults) };
+      visible: (sendSport === 'all' || draftSport(draft) === sendSport) &&
+        (!sendLeague || draft.game.league === sendLeague) && matchesBetDates(day, sendDates ?? defaults) };
   }).sort((a, b) => newestDateFirst(a.time, b.time)) : [];
   return <>
     <div className="sends-toolbar"><div className="segments" role="tablist" aria-label="Active Bets">{Object.keys(tabs).map(value => <button key={value} type="button" className={`segment${tab === value ? ' active' : ''}`} role="tab" aria-selected={tab === value} aria-controls={`${value}-panel`} id={`${value}-tab`} onClick={() => { window.location.hash = value === 'sends' ? '/bets' : `/bets?tab=${value}`; }}>{tabs[value]}</button>)}</div>{tab === 'sends' && <div className="sends-toolbar-actions">
-      <BetFilters sport={sendSport} onSportChange={setSendSport} dates={sendDates} onDatesChange={setSendDates}
+      <BetFilters sport={sendSport} onSportChange={changeSendSport} league={sendLeague} onLeagueChange={setSendLeague}
+        leagueOptions={leagueOptions} dates={sendDates} onDatesChange={setSendDates}
         defaults={defaults} defaultLabel="Today onward" dateLabel="Game dates" days={draftRows.map(row => row.day)} />
       <button type="button" className="button button-primary" aria-expanded={manualOpen} aria-controls={manualOpen ? 'manual-send-form' : undefined}
         disabled={loading || manualOpen} onClick={() => setManualOpen(true)}>Add manual bet</button>
-      <button type="button" className="button button-secondary" onClick={() => { void refresh(); void partnerRegistry.reload(); }} disabled={loading || partnerRegistry.loading || manualOpen}>{loading || partnerRegistry.loading ? 'Loading…' : 'Refresh Sends'}</button>
+      <button type="button" className="button button-secondary" onClick={() => { void refresh(); void partnerRegistry.reload(); void groupRegistry.reload(); }} disabled={loading || partnerRegistry.loading || manualOpen}>{loading || partnerRegistry.loading ? 'Loading…' : 'Refresh Sends'}</button>
     </div>}</div>
     {tab === 'raw' && <div id="raw-panel" role="tabpanel" aria-labelledby="raw-tab"><RawBetData /></div>}
+    {tab === 'groups' && <div id="groups-panel" role="tabpanel" aria-labelledby="groups-tab">
+      {partnerRegistry.error && <p role="alert" className="sends-error">{partnerRegistry.error}</p>}
+      <SendGroups registry={groupRegistry} partners={partnerRegistry.partners} partnersReady={!partnerRegistry.loading && !partnerRegistry.error} />
+    </div>}
     {tab === 'confirms' && <div id="confirms-panel" role="tabpanel" aria-labelledby="confirms-tab"><ConfirmsInbox filters={confirmFilters} onFiltersChange={setConfirmFilters} /></div>}
     {tab === 'sends' && <div id="sends-panel" role="tabpanel" aria-labelledby="sends-tab" className="sends-list">
       {error && <p role="alert" className="sends-error">{error}</p>}
       {partnerRegistry.error && <p role="alert" className="sends-error">{partnerRegistry.error} Refresh Sends to reload partner destinations.</p>}
+      {groupRegistry.error && <p role="alert" className="sends-error">{groupRegistry.error} You can still select individual partners.</p>}
       {manualOpen && <ManualSendForm onCreate={createManual} onClose={() => setManualOpen(false)} />}
       {loading ? <p role="status">Loading Sends…</p> : <>
-        {draftRows.map(({ draft, visible }) => <div key={draft.id} hidden={!visible}><SendCard draft={draft} registeredPartners={partnerRegistry.partners} partnersReady={!partnerRegistry.loading && !partnerRegistry.error} onSave={save} onSend={send} onRemove={remove} /></div>)}
+        {draftRows.map(({ draft, visible }) => <div key={draft.id} hidden={!visible}><SendCard draft={draft} registeredPartners={partnerRegistry.partners} partnersReady={!partnerRegistry.loading && !partnerRegistry.error} groups={groupRegistry.groups} groupsReady={!groupRegistry.loading && !groupRegistry.error} onSave={save} onSend={send} onSchedule={schedule} onCancelSchedule={cancelSchedule} onRemove={remove} /></div>)}
         {!error && !draftRows.some(row => row.visible) && <Panel><EmptyState icon="inbox"
           title={draftRows.length ? 'No Sends match your filters' : 'No Sends drafts yet'}
-          description={draftRows.length ? 'Change the sport or date range to see more Sends.' : 'Add a manual bet or select markets from a sports dashboard.'} /></Panel>}
+          description={draftRows.length ? 'Change the sport, league, or date range to see more Sends.' : 'Add a manual bet or select markets from a sports dashboard.'} /></Panel>}
       </>}
     </div>}
   </>;

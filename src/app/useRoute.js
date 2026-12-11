@@ -11,7 +11,7 @@ export function resolveRoute(hash) {
   if (path === '/telegram') return { ...betsPage, tab: 'confirms' };
   if (path === '/bets') {
     const tab = new URLSearchParams(hash.split('?')[1] || '').get('tab');
-    return { ...betsPage, tab: ['confirms', 'raw'].includes(tab) ? tab : 'sends' };
+    return { ...betsPage, tab: ['confirms', 'raw', 'groups'].includes(tab) ? tab : 'sends' };
   }
   const page = navigation.find(item => item.path === (path === '/sports' ? '/sports/hockey' : path));
   return page || { id: 'not-found', path, label: 'Page not found', description: '' };

@@ -3,6 +3,7 @@ import MarketPicker from './MarketPicker';
 
 const SendsContext = createContext({ openGame: () => {} });
 export const useSends = () => useContext(SendsContext);
+const draftInput = draft => ({ revision: draft.revision, markets: draft.markets, manualText: draft.manualText, notes: draft.notes, recipients: draft.recipients });
 async function request(path = '', method = 'GET', body) {
   const response = await fetch(`/api/send-drafts${path}`, {
     method, credentials: 'same-origin', cache: 'no-store',
@@ -37,18 +38,26 @@ export function SendsProvider({ children }) {
     return replace(data.draft);
   }, [replace]);
   const save = useCallback(async draft => {
-    const data = await request(`/${encodeURIComponent(draft.id)}`, 'PATCH', draft);
+    const data = await request(`/${encodeURIComponent(draft.id)}`, 'PATCH', draftInput(draft));
     return replace(data.draft);
   }, [replace]);
   const send = useCallback(async draft => {
-    const data = await request(`/${encodeURIComponent(draft.id)}/send`, 'POST', draft);
+    const data = await request(`/${encodeURIComponent(draft.id)}/send`, 'POST', draftInput(draft));
+    return replace(data.draft);
+  }, [replace]);
+  const schedule = useCallback(async (draft, scheduledLocal, group) => {
+    const data = await request(`/${encodeURIComponent(draft.id)}/schedule`, 'POST', { ...draftInput(draft), scheduledLocal, groupId: group?.id, groupRevision: group?.revision });
+    return replace(data.draft);
+  }, [replace]);
+  const cancelSchedule = useCallback(async (draft, scheduleId) => {
+    const data = await request(`/${encodeURIComponent(draft.id)}/cancel-schedule`, 'POST', { revision: draft.revision, scheduleId });
     return replace(data.draft);
   }, [replace]);
   const remove = useCallback(async draft => {
     await request(`/${encodeURIComponent(draft.id)}`, 'DELETE', { revision: draft.revision });
     setDrafts(current => current.filter(item => item.id !== draft.id));
   }, []);
-  return <SendsContext.Provider value={{ drafts, openGame, load, addManual, save, send, remove }}>
+  return <SendsContext.Provider value={{ drafts, openGame, load, addManual, save, send, schedule, cancelSchedule, remove }}>
     {notice && <div className="sends-notice" role="status">{notice}<a href="#/bets">View Sends →</a><button type="button" aria-label="Dismiss Sends notice" onClick={() => setNotice('')}>×</button></div>}
     {children}
     {game && <MarketPicker game={game} onClose={closeGame} onAdd={add} />}
