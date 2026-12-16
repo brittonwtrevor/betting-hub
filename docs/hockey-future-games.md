@@ -6,6 +6,14 @@ The source is the finished `EP-HOCKEY-DB-MODELS/my-shiny-app/data/FutureGames.cs
 
 The dashboard includes league, date range, search, home/away B2B, optional goalie experience/recency filters, column filters, sorting, pagination, and publication/source timestamps. Goalie filters apply to both teams and exclude missing experience/recency values. Filters start unrestricted so missing-goalie data is visible. Rows represent goalie scenarios, not confirmed starters. The view shows both unique game and scenario counts.
 
+## Live sportsbook odds
+
+The 10-minute `hockey-odds` job archives quotes in SQLite and publishes the matched pregame markets to `hub_hockey_live_odds` in the shared DigitalOcean MySQL database. Shiny and Betting Hub refresh from that publication about once a minute. The Betting Hub browser uses authenticated `GET /api/hockey/live-odds`, which returns the small odds snapshot separately from the model rows.
+
+Prices retain the quoted vig and follow DraftKings, Owls Insight, then Caddyshack priority by market. For AHL, Owls Insight requests BetUS and Bet105. A failed provider can retain its previous market for up to 30 minutes when another feed has no replacement. Both apps hide quotes at puck drop and once they are 30 minutes old. The Monitoring page reports publication separately from provider checks.
+
+The `HOCKEY_LIVE_ODDS=0` setting in the Betting Hub runtime and the corresponding Shiny deployment setting select the bundled model-export prices during rollback.
+
 ## Initial publication or upload only
 
 From betting-hub, after the hockey export completes:

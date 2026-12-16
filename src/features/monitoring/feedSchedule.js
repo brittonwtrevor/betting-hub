@@ -4,6 +4,7 @@ const feeds = [
   { id: 'hockey-dk', sport: 'Hockey', name: 'DraftKings odds', cadence: '10 min', green: 15, yellow: 30 },
   { id: 'hockey-owl', sport: 'Hockey', name: 'Owls Insight odds', cadence: '10 min', green: 15, yellow: 30 },
   { id: 'hockey-caddy', sport: 'Hockey', name: 'Caddyshack odds', cadence: '10 min', green: 15, yellow: 30 },
+  { id: 'hockey-live-odds-publish', sport: 'Hockey', name: 'Live odds published to apps', cadence: '10 min', green: 15, yellow: 30 },
   { id: 'hockey-odds-join', sport: 'Hockey', name: 'Odds joined to model', cadence: '12 hr', green: 840, yellow: 1440 },
   { id: 'ep-games', sport: 'Hockey', name: 'Elite Prospects games and results', cadence: '12 hr', green: 840, yellow: 1440 },
   { id: 'ep-game-logs', sport: 'Hockey', name: 'Elite Prospects game logs', cadence: '12 hr', green: 840, yellow: 1440 },

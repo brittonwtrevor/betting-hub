@@ -92,6 +92,10 @@ function oddsEvents(run, snapshots = {}) {
   const records = events.length && events.every(event => event.records != null) ? events.reduce((sum, event) => sum + event.records, 0) : null;
   events.push({ id: 'hockey-odds', at, status: isSuccess ? (records === 0 ? 'no_change' : 'success') : 'failed',
     durationMs: start ? Math.max(0, Date.parse(at) - Date.parse(start)) : null, dataAt: dataTimes.at(-1), records, unit: 'quotes' });
+  if (Object.hasOwn(run.scripts || {}, 'PUBLISH_LIVE_HOCKEY_ODDS.R')) {
+    const success = run.scripts['PUBLISH_LIVE_HOCKEY_ODDS.R'] === 0;
+    events.push({ id: 'hockey-live-odds-publish', at, status: success ? 'success' : 'failed', dataAt: success ? at : null });
+  }
   if (Object.hasOwn(run.scripts || {}, 'ADDING_ODDS.R')) {
     const success = run.scripts['ADDING_ODDS.R'] === 0;
     events.push({ id: 'hockey-odds-join', at, status: success ? 'success' : 'failed', dataAt: success ? at : null });
