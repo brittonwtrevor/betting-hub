@@ -390,6 +390,11 @@ function createHandler({ username, password, directory, requireHttps = true, upc
       try { return json(200, { feeds: await feedHealthService.list() }); }
       catch { return json(503, { message: 'Unable to read feed telemetry.' }); }
     }
+    if (pathname === '/api/hockey/live-odds') {
+      const json = (status, value) => reply(response, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, head);
+      try { return json(200, await hockeyGamesService.getLiveOdds()); }
+      catch { return json(503, { message: 'Fresh sportsbook odds are unavailable.' }); }
+    }
     if (pathname === '/api/hockey/future-games') {
       try {
         if (!hockeyGamesService) throw Object.assign(new Error(), { code: 'DB_NOT_CONFIGURED' });

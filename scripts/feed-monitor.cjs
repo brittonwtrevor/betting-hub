@@ -206,7 +206,7 @@ async function main([mode, ...args]) {
   }
   if (mode === 'lol') result = await run('sh', [path.join(lol, 'pipelines/full_pipeline.sh'), ...args], { env, cwd: lol });
   if (mode === 'hockey-rosters') result = await run(shim, ['CURRENT_ROSTERS.R', ...args], { env, cwd: hockeyApi });
-  if (mode === 'hockey-odds') result = await run('sh', [odds, ...args], { env });
+  if (mode === 'hockey-odds') result = await run('sh', [odds, '--publish-live', ...args], { env });
   const reportsOdds = (mode === 'hockey' || mode === 'hockey-odds') && !args.some(arg => ['--help', '-h', '--dry-run', '--upload-only'].includes(arg));
   if (reportsOdds) {
     const failedSince = mode === 'hockey-odds' && result.code !== 0 && !/^(true|1|yes|y)$/i.test(process.env.HOCKEY_ODDS_DRY_RUN || '') ? start : undefined;

@@ -65,6 +65,22 @@ function createHockeyGamesService({ env = process.env, createPool, now = () => n
       })();
       try { return await pending; } finally { pending = null; }
     },
+    async getLiveOdds() {
+      if (env.HOCKEY_LIVE_ODDS === '0') return { enabled: false };
+      if (!pool) pool = (createPool || require('mysql2/promise').createPool)(mysqlOptions(env));
+      const [rows] = await pool.query({
+        sql: 'SELECT published_at, run_id, prices FROM hub_hockey_live_odds WHERE singleton = 1',
+        timeout: 5000,
+      });
+      const row = rows[0];
+      if (!row || now().getTime() / 1000 - row.published_at >= 1800) return { enabled: true, prices: [] };
+      return {
+        enabled: true,
+        runId: row.run_id,
+        publishedAt: new Date(row.published_at * 1000).toISOString(),
+        prices: typeof row.prices === 'string' ? JSON.parse(row.prices) : row.prices,
+      };
+    },
     async close() { if (pool) await pool.end(); },
   };
 }

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import Icon from '../../../components/Icon';
 import { Badge, EmptyState, Panel, SearchField, SelectField } from '../../../components/ui';
 import { easternTime } from '../lol/upcoming';
-import { cellText, filterGames, hockeySendGame, sortFutureGames } from './futureGames';
+import { applyLiveOdds, cellText, filterGames, hockeySendGame, sortFutureGames } from './futureGames';
 import { useSends } from '../../bets/SendsContext';
 import '../lol/lol.css';
 import './hockey.css';
@@ -13,6 +13,7 @@ const clearSelection = { league: 'ALL', search: '', from: '', to: '', goalieFilt
 export default function HockeyFutureGames() {
   const { openGame } = useSends();
   const [data, setData] = useState(null);
+  const [odds, setOdds] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -43,12 +44,33 @@ export default function HockeyFutureGames() {
     return () => { active = false; controller.abort(); };
   }, [refresh]);
 
+  useEffect(() => {
+    if (!data) return undefined;
+    let active = true;
+    let timer;
+    const controller = new AbortController();
+    const poll = async () => {
+      try {
+        const result = await fetch('/api/hockey/live-odds', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+        const snapshot = result.ok ? await result.json() : null;
+        if (active) setOdds(snapshot);
+      } catch {
+        if (active) setOdds(null);
+      } finally {
+        if (active) timer = window.setTimeout(poll, 60000);
+      }
+    };
+    poll();
+    return () => { active = false; controller.abort(); window.clearTimeout(timer); };
+  }, [data]);
+
+  const gamesWithOdds = useMemo(() => applyLiveOdds(data?.games || [], odds), [data, odds]);
   const leagueOptions = useMemo(() => {
     const publishedLeagues = (data?.games || []).map(row => row.leagueName).filter(Boolean);
     const leagues = [...new Set([MEN_NCAA, ...publishedLeagues])].sort();
     return [{ value: 'ALL', label: 'All leagues' }, ...leagues.map(value => ({ value, label: value === MEN_NCAA ? 'NCAA (Men)' : value }))];
   }, [data]);
-  const visible = useMemo(() => sortFutureGames(filterGames(data?.games || [], data?.columns || [], selection), data?.columns.find(column => column.key === sort.key), sort.direction), [data, selection, sort]);
+  const visible = useMemo(() => sortFutureGames(filterGames(gamesWithOdds, data?.columns || [], selection), data?.columns.find(column => column.key === sort.key), sort.direction), [data, gamesWithOdds, selection, sort]);
   const totalPages = Math.max(1, Math.ceil(visible.length / Number(pageSize)));
   const currentPage = Math.min(page, totalPages - 1);
   const pageRows = visible.slice(currentPage * Number(pageSize), (currentPage + 1) * Number(pageSize));
@@ -86,7 +108,7 @@ export default function HockeyFutureGames() {
             </tbody></table>
           </div>
           <div className="lol-pagination"><span>{gameCount.toLocaleString()} games · {visible.length.toLocaleString()} goalie scenarios</span><div><button className="button button-secondary" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</button><span>Page {currentPage + 1} of {totalPages}</span><button className="button button-secondary" disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)}>Next</button></div></div>
-          <div className="lol-pagination lol-source"><span>Published: {easternTime(data.source?.updatedAt)} · Model export: {easternTime(data.source?.fileModifiedAt)}</span><span>Edges shown in percentage points</span></div>
+          <div className="lol-pagination lol-source"><span>Published: {easternTime(data.source?.updatedAt)} · Model export: {easternTime(data.source?.fileModifiedAt)}</span><span>{odds?.publishedAt ? `Sportsbook odds published ${easternTime(odds.publishedAt)}` : odds?.enabled === false ? 'Sportsbook odds from model export' : 'Fresh sportsbook odds are unavailable'}</span><span>Edges shown in percentage points</span></div>
         </>}
   </Panel>;
 }
