@@ -26,6 +26,7 @@ test('uses the inexpensive DigitalOcean model and sends only reply plus compact 
   assert.equal(calls[0].input.headers.Authorization, 'Bearer test-secret');
   const body = JSON.parse(calls[0].input.body);
   assert.equal(body.temperature, 0);
+  assert.match(body.messages[0].content, /SOO582 Soo 1x2 167 \+175/);
   assert.match(body.messages[0].content, /ODE337 Odense ML\/U6\.5 \$230 \+210/);
   assert.match(body.messages[0].content, /Do not merge separately priced or staked fills/);
   assert.doesNotMatch(calls[0].input.body, /test-secret|5550868176|trevor_partner|recipients|playTo/);
@@ -227,6 +228,35 @@ test('parses the Niagara reply as one cross-game parlay with its linked team, co
   assert.throws(() => validateExtraction(wrongTeam, {
     ...reply, text: 'NIA735 Niagara ML +150.5 x Boston College ML +470 $3000',
   }), /could not reliably match the team/);
+});
+
+test('reads Soo 1x2 as one regulation win pick even if AI splits it or reports a parlay', async () => {
+  const reply = { ...message, text: 'SOO582 Soo 1x2 167 +175', betIds: ['SOO582'],
+    contexts: [{ betId: 'SOO582', context: { ...context,
+      game: { sport: 'hockey', team_a: 'London Knights', team_b: 'Soo Greyhounds' },
+      markets: [{ id: 'b:ml', label: 'Soo Greyhounds ML (Away, incl OT/SO)' }],
+    } }] };
+  const parser = createConfirmParser({ env: { DO_INFERENCE_API_KEY: 'test-secret' }, fetchImpl: async () => {
+    assert.fail('A single 1X2 pick with a stake and signed price can be read directly');
+  } });
+  const result = await parser.parse(reply);
+  const expected = normalizeFields({ betId: 'SOO582', game: 'London Knights vs Soo Greyhounds',
+    team: 'Soo Greyhounds', bet: 'Soo Greyhounds win (1X2, regulation only)', risk: 167, odds: 175 }, 'hockey');
+  assert.deepEqual(result.bets, [expected]);
+  assert.deepEqual(result.issues, []);
+  for (const bets of [[{ ...expected, bet: 'Parlay: 1 x 2' }], [expected, { ...expected, team: 'Match', bet: 'Draw' }]]) {
+    assert.deepEqual(validateExtraction({ bets, issues: [] }, reply).bets, [expected]);
+  }
+  for (const [text, team, bet] of [
+    ['SOO582 London 1X2 -125 $200', 'London Knights', 'London Knights win (1X2, regulation only)'],
+    ['SOO582 Draw 1x2 $200 +320', 'Match', 'Draw (1X2, regulation only)'],
+  ]) {
+    const parsed = await parser.parse({ ...reply, text });
+    assert.deepEqual(parsed.bets.map(item => [item.team, item.bet]), [[team, bet]]);
+  }
+  const multiple = { ...reply, text: reply.text + '\nSoo ML $100 -110' };
+  const fills = [expected, { ...expected, bet: 'Moneyline', risk: 100, odds: -110 }];
+  assert.deepEqual(validateExtraction({ bets: fills, issues: [] }, multiple).bets, fills);
 });
 
 test('parses a hockey ML/total reply as one same-game parlay with combined risk and odds', async () => {

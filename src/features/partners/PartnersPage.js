@@ -9,7 +9,7 @@ import { EmptyState, InfoNote, Panel, SearchField, Segments, StatGrid } from '..
 
 const views = {
   balances: { title: 'Partner balances', columns: ['Partner', 'Split (%)', 'Open exposure', 'Settled P/L', 'Your share', 'Net payments received', 'Owed to you', 'Owed to partner'], empty: 'No partner balances yet' },
-  reports: { title: 'Bet reports', columns: ['Partner', 'Bet ID', 'Bet date (ET)', 'Event / Selection', 'Sport', 'Reported risk', 'Odds', 'Grade', 'Reported P/L', 'Split (%)', 'Your risk', 'Your P/L'], empty: 'No partner bets yet' },
+  reports: { title: 'Bet reports', columns: ['Partner', 'Bet ID', 'Bet date (ET)', 'Event / Selection', 'Sport', 'League', 'Reported risk', 'Odds', 'Grade', 'Reported P/L', 'Split (%)', 'Your risk', 'Your P/L'], empty: 'No partner bets yet' },
   payments: { title: 'Payments', columns: ['Partner', 'Date (ET)', 'Direction', 'Amount', 'Reference', 'Status'], empty: 'No payments recorded' },
 };
 const currency = value => Number.isFinite(value) ? new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value) : '—';
@@ -210,7 +210,8 @@ export default function PartnersPage({ partners: connectedPartners = [], bets, p
   })) : tab === 'reports' ? scopedBets.map(bet => {
     const details = [partnerName(bet.partnerId, bet.partnerName), bet.betId || '—', bet.betDate || date(bet.placedAt),
       [bet.event, bet.team && bet.team !== 'Match' ? bet.team : '', bet.selection].filter(Boolean).join(' / ') || '—',
-      bet.sport === 'lol' ? 'LoL' : bet.sport === 'hockey' ? 'Hockey' : bet.sport || '—'];
+      bet.sport === 'lol' ? 'LoL' : bet.sport === 'hockey' ? 'Hockey' : bet.sport || '—',
+      bet.league || '—'];
     const grade = bet.status === 'UNGRADED' ? 'Pending' : bet.status || '—';
     const odds = Number.isFinite(bet.odds) && bet.odds > 0 ? `+${bet.odds}` : bet.odds ?? '—';
     return { id: bet.id, partnerId: bet.partnerId,

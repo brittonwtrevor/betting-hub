@@ -8,7 +8,7 @@ const partners = [
   { id: 'b', name: 'Partner B', openExposure: 200, owedToYou: 0, owedToPartner: 40 },
 ];
 const bets = [
-  { id: 'a-bet', partnerId: 'a', event: 'Hockey game', selection: 'Over 5.5', stake: 100, odds: '+110', status: 'Settled', settledProfit: 110, yourShare: 55 },
+  { id: 'a-bet', partnerId: 'a', event: 'Hockey game', league: 'OHL', selection: 'Over 5.5', stake: 100, odds: '+110', status: 'Settled', settledProfit: 110, yourShare: 55 },
   { id: 'b-bet', partnerId: 'b', event: 'Race winner', selection: 'Driver B', stake: 200, odds: '+500', status: 'Open' },
 ];
 const payments = [
@@ -66,7 +66,9 @@ test('all-partners overview drills into a partner and scopes both bets and payme
   await user.click(screen.getByRole('button', { name: 'All Partners', exact: true }));
   await user.click(screen.getByRole('button', { name: 'Bet reports', exact: true }));
   expect(screen.getByText('Race winner / Driver B')).toBeInTheDocument();
-  await user.type(screen.getByRole('searchbox'), 'Hockey');
+  await user.type(screen.getByRole('searchbox'), 'ohl');
+  expect(within(reports).getByRole('columnheader', { name: 'League' })).toBeInTheDocument();
+  expect(within(reports).getByRole('cell', { name: 'OHL' })).toBeInTheDocument();
   expect(screen.queryByText('Race winner / Driver B')).not.toBeInTheDocument();
 });
 
@@ -271,7 +273,7 @@ test('updates all past bets, balances, exposure and the history CSV when the par
   persisted = [{ id: 'a', name: 'Partner A', telegramChannel: '@sam', splitPercent: 50, legacyIds: ['old-a'], revision: 1 },
     { id: 'b', name: 'Partner B', splitPercent: 100, revision: 1 }];
   reportedBets = [
-    { id: 'first', betId: 'BOS145', partnerId: 'old-a', stake: 1000, status: 'WIN', settledProfit: 1000, splitPercent: 100, yourRisk: 1000, yourShare: 1000 },
+    { id: 'first', betId: 'BOS145', partnerId: 'old-a', sport: 'hockey', league: 'NHL', stake: 1000, status: 'WIN', settledProfit: 1000, splitPercent: 100, yourRisk: 1000, yourShare: 1000 },
     { id: 'open', betId: 'BOS146', partnerId: 'a', stake: 1000, status: 'UNGRADED', settledProfit: null, splitPercent: 100, yourRisk: 1000 },
     { id: 'other', betId: 'TOR145', partnerId: 'b', stake: 1000, status: 'WIN', settledProfit: 1000, splitPercent: 100, revision: 1 },
   ];
@@ -309,6 +311,8 @@ test('updates all past bets, balances, exposure and the history CSV when the par
       reader.readAsText(URL.createObjectURL.mock.calls[0][0]);
     });
     expect(click.mock.instances[0].download).toBe('partner-a-bet-history.csv');
+    expect(csv).toContain('"Sport","League","Reported risk"');
+    expect(csv).toContain('"Hockey","NHL",1000');
     expect(csv).toContain('"Split (%)","Your risk","Your P/L"');
     expect(csv).toContain('"WIN",1000,10,100,100');
     expect(csv).not.toContain('TOR145');
